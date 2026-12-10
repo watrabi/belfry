@@ -1,0 +1,27 @@
+[package]
+name = "belfry-engine"
+description = "Compositor, audio mixer and ffmpeg-based capture/encode/multistream for Belfry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["monitor"]
+# Play the live mix to a local speaker/headphone output (uses cpal).
+monitor = ["dep:cpal"]
+
+[dependencies]
+belfry-scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+ab_glyph = "0.2"
+crossbeam-channel = "0.5"
+cpal = { version = "0.15", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

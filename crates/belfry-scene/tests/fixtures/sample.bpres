@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <placement name="Welcome" id="{11111111-1111-1111-1111-111111111111}">
+    <item type="4" name="Background" cname="Church background" srcid="{a1}" item="C:\Media\background.png" pos_left="0.000000" pos_top="0.000000" pos_right="1.000000" pos_bottom="1.000000" visible="1" volume="100" />
+    <item type="8" name="Title" srcid="{a2}" item="html:plugin:titleplg*{&quot;text&quot;:&quot;Welcome to Sunday Service&quot;,&quot;fontStyle&quot;:&quot;Georgia&quot;,&quot;color&quot;:&quot;#FFEEAA&quot;,&quot;outline&quot;:&quot;thin&quot;,&quot;outlineColor&quot;:&quot;#000000&quot;,&quot;textAlign&quot;:&quot;center&quot;,&quot;vertAlign&quot;:&quot;middle&quot;,&quot;opacity&quot;:100}" pos_left="0.100000" pos_top="0.400000" pos_right="0.900000" pos_bottom="0.600000" visible="1" />
+    <item type="1" name="Countdown" srcid="{a3}" item="C:\Media\countdown.mp4" OpWhenFinished="2" pos_left="0.700000" pos_top="0.700000" pos_right="0.950000" pos_bottom="0.950000" visible="0" volume="0.5" />
+  </placement>
+  <placement name="Sermon" id="{22222222-2222-2222-2222-222222222222}">
+    <item type="2" name="Logitech BRIO" cname="Pulpit camera" srcid="{b1}" item="@DEVICE:PNP:\\?\usb#vid_046d&amp;pid_085e#123#{65e8773d}\global" itemaudio="" pos_left="0" pos_top="0" pos_right="1" pos_bottom="1" visible="1" crop="0.05,0,0.05,0" keep_ar="1" />
+    <item type="2" name="Microphone (USB Audio CODEC)" srcid="{b2}" item="" itemaudio="{0.0.1.00000000}.\wave:{abcdef}" visible="1" volume="80" mute="0" />
+    <item type="11" name="Lower third" srcid="{b3}" item="{33333333-3333-3333-3333-333333333333}" pos_left="0" pos_top="0.75" pos_right="1" pos_bottom="1" visible="1" />
+  </placement>
+  <placement name="Lower third" id="{33333333-3333-3333-3333-333333333333}">
+    <item type="8" name="Speaker" srcid="{c1}" item="html:plugin:titleplg*{&quot;text&quot;:&quot;Pastor Name&quot;,&quot;color&quot;:&quot;#FFFFFF&quot;}" pos_left="0.05" pos_top="0.2" pos_right="0.6" pos_bottom="0.8" visible="1" />
+  </placement>
+  <placement name="Slides" id="{44444444-4444-4444-4444-444444444444}">
+    <item type="5" name="Projector" srcid="{d1}" item="&lt;screen desktop=&quot;\\.\DISPLAY2&quot; /&gt;" ScrCapShowMouse="1" pos_left="0" pos_top="0" pos_right="1" pos_bottom="1" visible="1" />
+    <item type="5" name="Lyrics app" srcid="{d2}" item="&lt;window module=&quot;C:\Program Files\Lyrics\lyrics.exe&quot; window=&quot;Lyrics Output&quot; class=&quot;LyricsWnd&quot; /&gt;" pos_left="0.6" pos_top="0" pos_right="1" pos_bottom="0.3" visible="1" rotate_z="90" />
+    <item type="7" name="Game" srcid="{d3}" item="&amp;lt;src wndname=&amp;quot;Game Window&amp;quot; imagename=&amp;quot;game.exe&amp;quot;/&amp;gt;" visible="0" />
+    <item type="8" name="Photos" srcid="{d4}" item="html:plugin:imageslideshowplg*{&quot;images&quot;:[&quot;C:/Photos/a.jpg&quot;,&quot;C:/Photos/b.jpg&quot;],&quot;delay&quot;:8,&quot;random&quot;:true}" pos_left="0" pos_top="0" pos_right="0.5" pos_bottom="0.5" visible="1" />
+    <item type="8" name="Announcements page" srcid="{d5}" item="https://example.org/announcements*{}" visible="1" />
+    <item type="1" name="Overflow room" srcid="{d6}" item="rtmp://192.168.1.20/live/overflow\buffer=1" visible="1" />
+    <item type="1" name="NDI cam" srcid="{d7}" item="smlndi://CAMERA-PC (Cam 1)" visible="1" />
+    <item type="1" name="Hymns" srcid="{d8}" FilePlaylist="C:\Hymns\one.mp4*0*0|C:\Hymns\two.mp4*0*0" OpWhenFinished="2" visible="1" />
+    <item type="99" name="Mystery" srcid="{d9}" item="something" visible="1" />
+  </placement>
+</configuration>

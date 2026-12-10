@@ -1,0 +1,12 @@
+[package]
+name = "belfry-scene"
+description = "Scene model for Belfry, plus an importer for XSplit Broadcaster presentation files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+quick-xml = "0.37"

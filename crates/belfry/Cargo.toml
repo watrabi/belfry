@@ -1,0 +1,29 @@
+[package]
+name = "belfry"
+description = "Belfry: a fast live-streaming studio that opens XSplit scenes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "belfry"
+path = "src/main.rs"
+
+[dependencies]
+belfry-scene.workspace = true
+belfry-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+# OpenGL renderer: works on older church PCs and keeps DirectX 12 out of the build.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+rfd = "0.15"
+directories = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+env_logger = "0.11"
+
+[features]
+default = ["monitor"]
+# Local audio monitoring through the sound card (cpal).
+monitor = ["belfry-engine/monitor"]

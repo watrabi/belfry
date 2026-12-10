@@ -1,0 +1,4 @@
+/target
+*.flv
+*.mkv
+.DS_Store
