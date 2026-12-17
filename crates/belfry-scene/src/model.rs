@@ -133,14 +133,20 @@ pub enum SourceKind {
     MediaFile { path: String, looping: bool },
     Playlist { paths: Vec<String>, looping: bool },
     /// A network stream read by ffmpeg (rtmp://, rtsp://, srt://, http://...).
-    NetworkStream { url: String },
+    /// `delay_ms` holds the picture and sound back, like XSplit's stream
+    /// delay, so a camera can be lined up with a slower one.
+    NetworkStream {
+        url: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        delay_ms: u32,
+    },
     Image { path: String },
     Slideshow { paths: Vec<String>, seconds_per_image: f32, random: bool },
     Text(TextStyle),
     Color { rgba: u32 },
     /// Another scene of the same project, drawn as a layer.
     Scene { scene_id: String },
-    /// A web page. Not rendered yet; kept so the scene round-trips.
+    /// A web page, drawn as a picture refreshed every few seconds.
     Browser { url: String },
     /// An NDI source. Not supported yet; kept so the scene round-trips.
     Ndi { name: String },
@@ -165,7 +171,8 @@ impl SourceKind {
             SourceKind::Window { title, executable } => format!("window:{title}:{executable}"),
             SourceKind::MediaFile { path, looping } => format!("media:{path}:{looping}"),
             SourceKind::Playlist { paths, looping } => format!("playlist:{}:{looping}", paths.join("|")),
-            SourceKind::NetworkStream { url } => format!("net:{url}"),
+            SourceKind::NetworkStream { url, delay_ms: 0 } => format!("net:{url}"),
+            SourceKind::NetworkStream { url, delay_ms } => format!("net:{url}:delay{delay_ms}"),
             _ => return None,
         })
     }
@@ -200,7 +207,7 @@ impl SourceKind {
             SourceKind::Text(_) => "Text",
             SourceKind::Color { .. } => "Color",
             SourceKind::Scene { .. } => "Scene",
-            SourceKind::Browser { .. } => "Web page (not rendered yet)",
+            SourceKind::Browser { .. } => "Web page",
             SourceKind::Ndi { .. } => "NDI (not supported yet)",
             SourceKind::Unsupported { .. } => "Unsupported",
         }
@@ -480,4 +487,8 @@ mod tests {
         let p = Project::default();
         assert_eq!(p.new_id("scene"), "scene-2");
     }
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }

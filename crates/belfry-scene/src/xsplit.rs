@@ -337,7 +337,7 @@ fn map_source(xs_type: i64, a: &HashMap<String, String>, notes: &mut Vec<String>
                 }
                 // XSplit appends extra settings after a backslash.
                 let url = item.split('\\').next().unwrap_or(item).to_string();
-                return SourceKind::NetworkStream { url };
+                return SourceKind::NetworkStream { url, delay_ms: stream_delay_ms(item) };
             }
             // XSplit may append "*in*out" trim points to the path.
             let path = strip_trim_suffix(item);
@@ -402,6 +402,13 @@ fn strip_trim_suffix(item: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// The `delay_ms:N` setting XSplit appends to a network stream, if any.
+fn stream_delay_ms(item: &str) -> u32 {
+    let Some(i) = item.find("delay_ms:") else { return 0 };
+    let digits: String = item[i + "delay_ms:".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().unwrap_or(0).min(60_000)
 }
 
 /// XSplit stores the full source string, with its settings, as the name of
@@ -545,7 +552,7 @@ fn map_html(item: &str, notes: &mut Vec<String>) -> SourceKind {
     }
     if item.starts_with("http://") || item.starts_with("https://") {
         let url = item.split('*').next().unwrap_or(item).to_string();
-        notes.push("is a web page; web pages are kept but not drawn yet".into());
+        notes.push("is a web page; it is drawn as a still picture of the page, taken again every 5 seconds with Edge or Chrome".into());
         return SourceKind::Browser { url };
     }
     unsupported("XSplit plugin", item, notes)
@@ -559,6 +566,9 @@ mod tests {
     fn cleans_xsplit_layer_names() {
         assert_eq!(clean_layer_name(r"rtmp://192.168.0.50/live/cam\\demux:rtmp_live:live\filter:delay_ms:0  CAM 4"), "rtmp://192.168.0.50/live/cam CAM 4");
         assert_eq!(clean_layer_name(r"rtmp://h/live/av0\\demux:rtmp_live:live\filter:delay_ms:1000"), "rtmp://h/live/av0");
+        assert_eq!(stream_delay_ms(r"rtmp://h/live/av0\\demux:rtmp_live:live\filter:delay_ms:1000"), 1000);
+        assert_eq!(stream_delay_ms(r"rtmp://h/live/cam\\demux:rtmp_live:live\filter:delay_ms:0  CAM 4"), 0);
+        assert_eq!(stream_delay_ms("rtmp://h/live/cam"), 0);
         assert_eq!(clean_layer_name(r"D:\B  P VEDIOS\EXIT USE THIS.mp4"), "EXIT USE THIS.mp4");
         assert_eq!(clean_layer_name("     CLOSE UP CAM        Cam 3"), "CLOSE UP CAM Cam 3");
         assert_eq!(clean_layer_name("Overhead"), "Overhead");

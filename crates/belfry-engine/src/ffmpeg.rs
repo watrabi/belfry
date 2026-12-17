@@ -217,7 +217,7 @@ pub fn input_spec(source: &SourceKind, canvas: &Canvas, os: Os, use_ddagrab: boo
             spec.args.extend([s("-re"), s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), tmp.to_string_lossy().into_owned()]);
             spec.temp_file = Some(tmp);
         }
-        (SourceKind::NetworkStream { url }, _) => {
+        (SourceKind::NetworkStream { url, .. }, _) => {
             if url.is_empty() {
                 return Err(s("no stream address set"));
             }
@@ -227,6 +227,88 @@ pub fn input_spec(source: &SourceKind, canvas: &Canvas, os: Os, use_ddagrab: boo
         (other, _) => return Err(format!("{} is not a live input", other.type_label())),
     }
     Ok(spec)
+}
+
+/// How long a source's picture and sound are held back.
+fn stream_delay_ms(source: &SourceKind) -> u32 {
+    match source {
+        SourceKind::NetworkStream { delay_ms, .. } => *delay_ms,
+        _ => 0,
+    }
+}
+
+/// Most memory a frame delay may hold; older frames are dropped past it.
+const MAX_DELAY_BYTES: usize = 1536 * 1024 * 1024;
+
+/// Holds video frames back by a fixed time, for XSplit's stream delay.
+pub struct FrameDelay {
+    delay: Duration,
+    queue: std::collections::VecDeque<(Instant, Arc<Frame>)>,
+    bytes: usize,
+}
+
+impl FrameDelay {
+    pub fn new(delay_ms: u32) -> FrameDelay {
+        FrameDelay { delay: Duration::from_millis(delay_ms as u64), queue: Default::default(), bytes: 0 }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.delay.is_zero()
+    }
+
+    /// Adds a frame that arrived at `now`, and returns the newest frame that
+    /// has waited long enough to be shown, if any.
+    pub fn push(&mut self, now: Instant, frame: Arc<Frame>) -> Option<Arc<Frame>> {
+        self.bytes += frame_bytes(&frame);
+        self.queue.push_back((now, frame));
+        let mut due = None;
+        while let Some((t, _)) = self.queue.front() {
+            if now.duration_since(*t) < self.delay && self.bytes <= MAX_DELAY_BYTES {
+                break;
+            }
+            let (_, f) = self.queue.pop_front().unwrap();
+            self.bytes -= frame_bytes(&f);
+            due = Some(f);
+        }
+        due
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+fn frame_bytes(f: &Frame) -> usize {
+    f.width as usize * f.height as usize * 4
+}
+
+/// Holds sound back by a fixed time, counted in samples so it stays exact.
+pub struct SampleDelay {
+    fifo: std::collections::VecDeque<f32>,
+    len: usize,
+}
+
+impl SampleDelay {
+    pub fn new(delay_ms: u32) -> SampleDelay {
+        let len = (crate::audio::SAMPLE_RATE as u64 * delay_ms as u64 / 1000) as usize * CHANNELS;
+        SampleDelay { fifo: Default::default(), len }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.len > 0
+    }
+
+    /// Adds samples and moves the ones that have waited long enough to `out`.
+    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        self.fifo.extend(input.iter().copied());
+        while self.fifo.len() > self.len {
+            out.push(self.fifo.pop_front().unwrap());
+        }
+    }
 }
 
 fn fastrand_u64() -> u64 {
@@ -485,7 +567,10 @@ impl RunCtx {
         });
 
         // Audio: ffmpeg connects to our listener and streams f32le.
+        let delay_ms = stream_delay_ms(&self.source);
         let audio_thread = listener.map(|l| {
+            let mut delay = SampleDelay::new(delay_ms);
+            let mut delayed = Vec::new();
             let ring = self.audio.clone();
             let meter = self.meter.clone();
             let stop = self.stop.clone();
@@ -517,8 +602,15 @@ impl RunCtx {
                             samples.clear();
                             samples.extend(carry[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
                             carry.drain(..whole);
-                            ring.push(&samples);
-                            meter.update(&samples);
+                            let samples = if delay.is_active() {
+                                delayed.clear();
+                                delay.push(&samples, &mut delayed);
+                                &delayed
+                            } else {
+                                &samples
+                            };
+                            ring.push(samples);
+                            meter.update(samples);
                         }
                         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                         Err(_) => break,
@@ -544,13 +636,23 @@ impl RunCtx {
             if let Some((w, h)) = size {
                 *self.state.lock() = InputState::Running { width: w, height: h };
                 let n = w as usize * h as usize * 4;
+                let mut delay = FrameDelay::new(delay_ms);
                 loop {
                     let mut buf = vec![0u8; n];
                     if out.read_exact(&mut buf).is_err() {
                         break;
                     }
                     got_frame = true;
-                    *self.frame.lock() = Frame::from_rgba(w, h, buf).map(Arc::new);
+                    let frame = Frame::from_rgba(w, h, buf).map(Arc::new);
+                    if delay.is_active() {
+                        if let Some(f) = frame {
+                            if let Some(due) = delay.push(Instant::now(), f) {
+                                *self.frame.lock() = Some(due);
+                            }
+                        }
+                    } else {
+                        *self.frame.lock() = frame;
+                    }
                     if self.stopped() {
                         break;
                     }
@@ -714,6 +816,32 @@ pub fn list_devices(ffmpeg: &Path) -> DeviceList {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn frame_delay_holds_frames_back() {
+        let mut d = FrameDelay::new(1000);
+        let t0 = Instant::now();
+        let f = |v: u8| Arc::new(Frame::from_rgba(1, 1, vec![v; 4]).unwrap());
+        assert!(d.push(t0, f(1)).is_none());
+        assert!(d.push(t0 + Duration::from_millis(500), f(2)).is_none());
+        let out = d.push(t0 + Duration::from_millis(1100), f(3)).unwrap();
+        assert_eq!(out.data[0], 1);
+        let out = d.push(t0 + Duration::from_millis(1600), f(4)).unwrap();
+        assert_eq!(out.data[0], 2);
+        assert_eq!(d.len(), 2);
+        assert!(!FrameDelay::new(0).is_active());
+    }
+
+    #[test]
+    fn sample_delay_is_exact() {
+        let mut d = SampleDelay::new(10); // 480 frames of stereo
+        let mut out = Vec::new();
+        d.push(&vec![1.0; 960], &mut out);
+        assert!(out.is_empty());
+        d.push(&vec![2.0; 100], &mut out);
+        assert_eq!(out, vec![1.0; 100]);
+        assert!(!SampleDelay::new(0).is_active());
+    }
     use super::*;
 
     #[test]

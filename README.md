@@ -91,14 +91,14 @@ before a Sunday.
 | XSplit text (font, size, colour, outline, bold, alignment) | Imported |
 | XSplit's Background source | Imported as a black fill |
 | Blackmagic DeckLink inputs saved by XSplit | Opened by their saved device path on Windows; not tried on a real card yet |
-| RTMP/RTSP camera feeds | Work; XSplit's extra network delay setting isn't applied yet |
+| RTMP/RTSP camera feeds | Work. XSplit's delay setting is imported and applied, and can be changed under the source's Settings (Delay) |
 | Cameras, microphones (DirectShow on Windows, V4L2/PulseAudio on Linux) | Works through ffmpeg |
 | Screen capture | Windows (Desktop Duplication, falls back to GDI), Linux X11. Not Wayland |
 | Window capture | Windows only, matched by window title |
 | XSplit game capture | Imported as a window capture |
 | Video, audio, playlists, images, slideshows, text, colours | Works |
 | Scenes inside scenes | Works (up to 8 deep) |
-| Web page (HTML) sources | Kept in the file but **not drawn yet**. Capture a browser window instead |
+| Web page (HTML) sources | Drawn as a still picture of the page, taken again every 5 seconds by the Edge or Chrome already on the PC (headless, with its own empty profile). Video on the page won't move; capture a browser window for that |
 | NDI | **Not supported yet** |
 | Layer rotation | Kept but **not drawn yet** |
 | XSplit crop, keep-aspect and opacity | Read when present, but the attribute names are a best guess until we see a real file from your setup |

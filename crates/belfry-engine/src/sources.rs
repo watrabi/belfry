@@ -24,6 +24,7 @@ pub struct StaticSources {
     fonts: FontBook,
     images: Mutex<HashMap<String, (Option<SystemTime>, Loaded)>>,
     texts: Mutex<HashMap<u64, Arc<Frame>>>,
+    web: crate::webpage::WebPages,
 }
 
 fn hash_of<T: Hash>(t: &T) -> u64 {
@@ -133,7 +134,11 @@ impl StaticSources {
                     Err(e) => placeholder(e),
                 }
             }
-            SourceKind::Browser { url } => placeholder(format!("Web page (not drawn yet)\n{url}")),
+            SourceKind::Browser { url } => match self.web.get(url, size) {
+                crate::webpage::PageState::Ready(f) => Some(f),
+                crate::webpage::PageState::Loading => placeholder(format!("Loading web page…\n{url}")),
+                crate::webpage::PageState::Failed(e) => placeholder(format!("Web page: {e}\n{url}")),
+            },
             SourceKind::Ndi { name } => placeholder(format!("NDI (not supported yet)\n{name}")),
             SourceKind::Unsupported { origin, .. } => placeholder(format!("Could not import\n{origin}")),
             _ => None,
@@ -160,7 +165,7 @@ mod tests {
     #[test]
     fn placeholders_only_in_preview() {
         let s = StaticSources::default();
-        let l = Layer::new("b", "b", SourceKind::Browser { url: "https://example.org".into() });
+        let l = Layer::new("b", "b", SourceKind::Ndi { name: "cam".into() });
         assert!(s.video(&l, (200, 100), true, 0.0).is_none());
         assert!(s.video(&l, (200, 100), false, 0.0).is_some());
     }

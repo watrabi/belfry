@@ -24,6 +24,11 @@ fn print_import_report(path: &str) -> i32 {
                         rc.h,
                         if l.visible { "" } else { "  (hidden)" }
                     );
+                    if let belfry_scene::SourceKind::NetworkStream { delay_ms, .. } = &l.source {
+                        if *delay_ms > 0 {
+                            println!("        delayed by {delay_ms} ms");
+                        }
+                    }
                 }
             }
             if r.notes.is_empty() {

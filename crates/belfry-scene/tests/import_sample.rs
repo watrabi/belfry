@@ -73,7 +73,7 @@ fn slides_scene_captures_and_unsupported() {
         SourceKind::Slideshow { paths: vec!["C:/Photos/a.jpg".into(), "C:/Photos/b.jpg".into()], seconds_per_image: 8.0, random: true }
     );
     assert_eq!(s.layers[4].source, SourceKind::Browser { url: "https://example.org/announcements".into() });
-    assert_eq!(s.layers[5].source, SourceKind::NetworkStream { url: "rtmp://192.168.1.20/live/overflow".into() });
+    assert_eq!(s.layers[5].source, SourceKind::NetworkStream { url: "rtmp://192.168.1.20/live/overflow".into(), delay_ms: 0 });
     assert_eq!(s.layers[6].source, SourceKind::Ndi { name: "CAMERA-PC (Cam 1)".into() });
     assert_eq!(
         s.layers[7].source,

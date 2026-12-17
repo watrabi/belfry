@@ -1365,7 +1365,7 @@ impl BelfryApp {
                                 changed = true;
                             }
                         }
-                        if matches!(l.source, SourceKind::Unsupported { .. } | SourceKind::Browser { .. } | SourceKind::Ndi { .. }) {
+                        if matches!(l.source, SourceKind::Unsupported { .. } | SourceKind::Ndi { .. }) {
                             ui.label(RichText::new("⚠").color(Color32::YELLOW)).on_hover_text("Belfry can't show this yet; see its properties");
                         }
                     });
@@ -1534,7 +1534,7 @@ impl BelfryApp {
         }
         if ui.button("Network stream (RTMP, HLS, …)").clicked() {
             ui.close();
-            self.add_layer("Stream", SourceKind::NetworkStream { url: String::new() });
+            self.add_layer("Stream", SourceKind::NetworkStream { url: String::new(), delay_ms: 0 });
         }
         let others: Vec<(String, String)> = self.project.scenes.iter().filter(|s| s.id != self.preview_scene).map(|s| (s.id.clone(), s.name.clone())).collect();
         ui.menu_button("Another scene", |ui| {
@@ -2379,9 +2379,13 @@ fn source_editor(ui: &mut Ui, src: &mut SourceKind, devices: &DeviceList, scenes
             ui.checkbox(looping, "Loop");
             ui.end_row();
         }
-        SourceKind::NetworkStream { url } => {
+        SourceKind::NetworkStream { url, delay_ms } => {
             ui.label("Address");
             ui.add(egui::TextEdit::singleline(url).hint_text("rtmp://, rtsp://, https://…m3u8").desired_width(260.0));
+            ui.end_row();
+            ui.label("Delay");
+            ui.add(egui::DragValue::new(delay_ms).range(0..=10_000).speed(10.0).suffix(" ms"))
+                .on_hover_text("Holds this stream's picture and sound back, to line it up with a slower camera.");
             ui.end_row();
         }
         SourceKind::Image { path } => {
@@ -2448,7 +2452,7 @@ fn source_editor(ui: &mut Ui, src: &mut SourceKind, devices: &DeviceList, scenes
             ui.text_edit_singleline(url);
             ui.end_row();
             ui.label("");
-            ui.label(RichText::new("Web page layers aren't drawn yet. Use a screen or window capture of a browser instead.").color(Color32::YELLOW));
+            ui.label(RichText::new("Shown as a still picture of the page, taken again every 5 seconds with Edge or Chrome. Video on the page won't move; for that, capture a browser window instead.").color(Color32::from_gray(170)));
             ui.end_row();
         }
         SourceKind::Ndi { name } => {

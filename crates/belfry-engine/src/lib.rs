@@ -14,6 +14,7 @@ pub mod monitor;
 pub mod output;
 pub mod sources;
 pub mod text;
+pub mod webpage;
 
 use std::collections::VecDeque;
 use std::sync::Arc;

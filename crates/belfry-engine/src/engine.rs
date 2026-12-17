@@ -653,7 +653,7 @@ mod tests {
         a.volume = 0.5;
         let mut b = Layer::new("b", "muted", SourceKind::MediaFile { path: "x.mp3".into(), looping: false });
         b.muted = true;
-        let mut hidden = Layer::new("c", "hidden", SourceKind::NetworkStream { url: "rtmp://x".into() });
+        let mut hidden = Layer::new("c", "hidden", SourceKind::NetworkStream { url: "rtmp://x".into(), delay_ms: 0 });
         hidden.visible = false;
         p.scenes[0].layers = vec![a, b, hidden];
         p.global_audio.push(GlobalAudio { id: "mic".into(), name: "Pulpit".into(), device: "Mic".into(), volume: 0.8, muted: false });
