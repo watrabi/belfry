@@ -22,6 +22,8 @@ rfd = "0.15"
 directories = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 env_logger = "0.11"
+# CPU and memory used by Belfry, for the status bar.
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [features]
 default = ["monitor"]

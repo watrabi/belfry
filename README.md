@@ -9,19 +9,36 @@ It's written in Rust and leaves all capture, decoding and encoding to
 ffmpeg, which runs as a separate program. Belfry isn't affiliated with XSplit
 or SplitmediaLabs.
 
-![Belfry with a nested scene selected in the preview](docs/screenshot.png)
+![Belfry in split mode: preview stage, Push Live and the live stage on top; audio, sources and scene tiles underneath](docs/screenshot.png)
 
 ## What you get
 
-- **Preview on the left, live on the right.** Build or fix the next scene in
-  the preview while the congregation sees the live side, then press
-  **Go live** (or Ctrl+Enter). Cut or fade, with an optional swap.
+- **Laid out like XSplit Broadcaster.** File, Outputs, Tools, View and Help
+  menus; the audio strip and source list bottom left with XSplit's buttons
+  (Add Source, Copy, Paste, Remove, Rename, Settings, up and down); scene
+  tiles with live thumbnails bottom right; and a status bar with display and
+  output frame rates, bitrate, dropped frames, and the CPU and memory Belfry
+  uses.
+- **Split mode or Classic mode,** like XSplit. In split mode the preview
+  stage sits beside the live stage: build or fix the next scene while the
+  congregation sees the live side, then press **Push Live** (or Ctrl+Enter).
+  Click a scene tile, or use **Change Preview scene to**, to pick what comes
+  next; double-click a tile to put it live at once. Cut or fade, with an
+  optional swap. Classic mode has one stage, and clicking a scene puts it
+  live.
 - **Layered scenes.** Cameras, microphones, screens, windows (Windows only),
   video and audio files, playlists, images, slideshows, text, colour fills,
   network streams (RTMP, RTSP, HLS) and scenes inside other scenes. Drag a
   layer in the preview to move it, drag the corners to resize, arrow keys to
   nudge (Shift for 10 px), Shift while dragging turns off snapping. Each
-  layer has crop, opacity, keep-aspect, show/hide and lock.
+  layer has crop, opacity, keep-aspect, show/hide and lock. Double-click a
+  source, or press **Settings**, for its properties.
+- **Videos start from the beginning** when their scene goes live, so
+  countdowns and bumpers play from the top (turn this off in Settings).
+  **Restart video** in a video's properties plays it again.
+- **Blackmagic DeckLink inputs.** XSplit saves which input of a multi-input
+  card (like the DeckLink Quad HDMI Recorder) each camera uses; Belfry keeps
+  that and opens the same input.
 - **Multistream.** One encode goes to every destination you turn on. YouTube
   and Facebook presets fill in the server (Facebook needs `rtmps://`, which
   the preset uses). Belfry tells ffmpeg to keep the other destinations going if one drops,
@@ -40,17 +57,18 @@ or SplitmediaLabs.
    next to `belfry.exe`) and unzip it anywhere.
    On Linux, install ffmpeg from your package manager.
 2. Run `belfry.exe`.
-3. **File > Import XSplit scenes…** and pick your XSplit scenes file. XSplit
+3. **File > Import XSplit presentation…** and pick your XSplit scenes file. XSplit
    keeps them in `Placements.bpres`, normally in
    `C:\ProgramData\SplitMediaLabs\XSplit\Presentation2.0\` (the dialog starts
    there when that folder exists). Copy it from the XSplit computer if Belfry
    runs on another one.
 4. Belfry lists anything it couldn't bring over. Check each scene, fix
-   device names in **Properties** if they differ on this computer, then
+   device names in the source's **Settings** if they differ on this computer, then
    **File > Save** to keep it as a Belfry project (`.belfry.json`).
-5. **View > Settings**: add your YouTube and Facebook stream keys, turn
-   them on, pick the encoder and bitrate.
-6. **Start streaming.** Stopping asks first.
+5. **Outputs > Set up outputs…**: add your YouTube and Facebook stream
+   keys, pick the encoder and bitrate. Tick the ones to use in the
+   **Outputs** menu.
+6. **Start streaming** (top right). Stopping asks first.
 
 To check what a scenes file imports as without opening the window:
 
@@ -70,6 +88,10 @@ before a Sunday.
 | Feature | Status |
 | --- | --- |
 | XSplit scenes, positions, visibility, z-order, volume/mute | Imported |
+| XSplit text (font, size, colour, outline, bold, alignment) | Imported |
+| XSplit's Background source | Imported as a black fill |
+| Blackmagic DeckLink inputs saved by XSplit | Opened by their saved device path on Windows; not tried on a real card yet |
+| RTMP/RTSP camera feeds | Work; XSplit's extra network delay setting isn't applied yet |
 | Cameras, microphones (DirectShow on Windows, V4L2/PulseAudio on Linux) | Works through ffmpeg |
 | Screen capture | Windows (Desktop Duplication, falls back to GDI), Linux X11. Not Wayland |
 | Window capture | Windows only, matched by window title |

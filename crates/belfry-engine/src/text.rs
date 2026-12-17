@@ -104,6 +104,31 @@ impl FontBook {
 
     /// The font for a family name or file path, falling back to a common
     /// sans-serif font. `None` only if the system has no usable fonts.
+    /// The bold face of a family when the system has one, else the regular face.
+    pub fn get_styled(&self, family: &str, bold: bool) -> Option<Arc<FontVec>> {
+        if bold && !family.is_empty() && !Path::new(family).is_file() {
+            let key = format!("{family}\u{1}bold");
+            if let Some(f) = self.loaded.lock().get(&key) {
+                if f.is_some() {
+                    return f.clone();
+                }
+                return self.get(family);
+            }
+            let want = squash(family);
+            let files = self.all_files();
+            let stem = |p: &PathBuf| squash(p.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+            let found = [format!("{want}bold"), format!("{want}bd"), format!("{want}b")]
+                .iter()
+                .find_map(|w| files.iter().find(|p| stem(p) == *w))
+                .and_then(|p| Self::load(p));
+            self.loaded.lock().insert(key, found.clone());
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.get(family)
+    }
+
     pub fn get(&self, family: &str) -> Option<Arc<FontVec>> {
         if let Some(f) = self.loaded.lock().get(family) {
             return f.clone();
@@ -142,7 +167,7 @@ pub fn render_text(fonts: &FontBook, style: &TextStyle, width: u32, height: u32,
     let width = width.max(1);
     let height = height.max(1);
     let mut frame = Frame::solid(width, height, style.background);
-    let Some(font) = fonts.get(&style.font) else { return frame };
+    let Some(font) = fonts.get_styled(&style.font, style.bold) else { return frame };
     let px = (style.size * scale).max(1.0);
     let sf = font.as_scaled(PxScale::from(px));
     let outline = (style.outline * scale).round().max(0.0) as i32;

@@ -39,6 +39,7 @@ enum Command {
     Screenshot(PathBuf),
     SetMonitor(Option<String>),
     StopMonitor,
+    RestartInput(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +82,11 @@ pub struct Shared {
     pub program_scene: Mutex<String>,
     pub transition: Mutex<Transition>,
     pub swap_on_take: AtomicBool,
+    /// Start videos from the beginning when their scene goes live.
+    pub restart_media_on_live: AtomicBool,
+    /// Small pictures of every scene for the scene tiles.
+    pub thumbs: Mutex<HashMap<String, Arc<Frame>>>,
+    pub thumbs_generation: std::sync::atomic::AtomicU64,
     pub display: Mutex<Display>,
     pub meters: Mutex<Vec<MeterEntry>>,
     pub master: Mutex<Levels>,
@@ -114,6 +120,9 @@ impl Engine {
             program_scene: Mutex::new(first),
             transition: Mutex::new(Transition::default()),
             swap_on_take: AtomicBool::new(false),
+            restart_media_on_live: AtomicBool::new(true),
+            thumbs: Mutex::new(HashMap::new()),
+            thumbs_generation: std::sync::atomic::AtomicU64::new(0),
             display: Mutex::new(Display::default()),
             meters: Mutex::new(Vec::new()),
             master: Mutex::new(Levels::default()),
@@ -162,6 +171,11 @@ impl Engine {
         let _ = self.tx.send(if on { Command::SetMonitor(device) } else { Command::StopMonitor });
     }
 
+    /// Play a video or playlist input again from the start.
+    pub fn restart_input(&self, key: &str) {
+        let _ = self.tx.send(Command::RestartInput(key.to_string()));
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.shared.output.lock().as_ref().map(|s| s.running).unwrap_or(false)
     }
@@ -182,7 +196,26 @@ impl Drop for Engine {
 
 struct InputSlot {
     input: LiveInput,
+    source: SourceKind,
     last_used: Instant,
+}
+
+/// True for sources that play a file from the start (not live devices).
+fn is_media(src: &SourceKind) -> bool {
+    matches!(src, SourceKind::MediaFile { .. } | SourceKind::Playlist { .. })
+}
+
+/// Inputs of the visible media layers in a scene (and scenes inside it).
+fn media_inputs(project: &Project, scene_id: &str) -> HashMap<String, SourceKind> {
+    let mut out = HashMap::new();
+    for scene in project.scene_closure(scene_id) {
+        for l in scene.layers.iter().filter(|l| l.visible && is_media(&l.source)) {
+            if let Some(k) = l.source.input_key() {
+                out.entry(k).or_insert_with(|| l.source.clone());
+            }
+        }
+    }
+    out
 }
 
 struct Provider<'a> {
@@ -220,6 +253,12 @@ fn needed_inputs(project: &Project, scenes: &[&str]) -> HashMap<String, SourceKi
     for id in scenes {
         for scene in project.scene_closure(id) {
             for l in &scene.layers {
+                // Hidden videos wait until they are shown, so they start from
+                // the beginning; hidden cameras keep running so showing them
+                // is instant.
+                if !l.visible && is_media(&l.source) {
+                    continue;
+                }
                 if let Some(k) = l.source.input_key() {
                     out.entry(k).or_insert_with(|| l.source.clone());
                 }
@@ -277,6 +316,10 @@ struct TransitionRun {
 fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
     let statics = StaticSources::default();
     let mut inputs: HashMap<String, InputSlot> = HashMap::new();
+    // Restarted inputs warming up; they replace the old one at their first frame.
+    let mut fresh: HashMap<String, (LiveInput, Instant)> = HashMap::new();
+    let mut thumb_next = 0usize;
+    let mut thumb_scenes: HashMap<String, (belfry_scene::Scene, Instant)> = HashMap::new();
     let mut output: Option<OutputSession> = None;
     #[cfg(feature = "monitor")]
     let mut monitor: Option<crate::monitor::Monitor> = None;
@@ -318,6 +361,16 @@ fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
                         }
                     }
                     *shared.program_scene.lock() = preview.clone();
+                    if shared.restart_media_on_live.load(Ordering::SeqCst) {
+                        let already_live = media_inputs(&project, &program);
+                        for (k, src) in media_inputs(&project, &preview) {
+                            if already_live.contains_key(&k) || !inputs.contains_key(&k) {
+                                continue;
+                            }
+                            let ff = shared.ffmpeg.lock().clone();
+                            fresh.insert(k.clone(), (LiveInput::start(k, src, c, ff, shared.log.clone()), Instant::now()));
+                        }
+                    }
                     if shared.swap_on_take.load(Ordering::SeqCst) {
                         *shared.preview_scene.lock() = program;
                     }
@@ -345,6 +398,13 @@ fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
                     *shared.output.lock() = None;
                 }
                 Command::Screenshot(p) => screenshots.push(p),
+                Command::RestartInput(k) => {
+                    if let Some(slot) = inputs.get(&k) {
+                        let ff = shared.ffmpeg.lock().clone();
+                        let src = slot.source.clone();
+                        fresh.insert(k.clone(), (LiveInput::start(k, src, c, ff, shared.log.clone()), Instant::now()));
+                    }
+                }
                 #[cfg(feature = "monitor")]
                 Command::SetMonitor(dev) => match crate::monitor::Monitor::start(dev.as_deref()) {
                     Ok(m) => {
@@ -383,11 +443,29 @@ fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
                 None => {
                     let ff = shared.ffmpeg.lock().clone();
                     let input = LiveInput::start(key.clone(), src.clone(), c, ff, shared.log.clone());
-                    inputs.insert(key.clone(), InputSlot { input, last_used: now });
+                    inputs.insert(key.clone(), InputSlot { input, source: src.clone(), last_used: now });
                 }
             }
         }
-        inputs.retain(|_, slot| now.duration_since(slot.last_used) < Duration::from_secs(5));
+        // Media that is no longer shown stops at once, so it starts from the
+        // beginning next time; devices get a grace period.
+        inputs.retain(|key, slot| {
+            let grace = if is_media(&slot.source) { Duration::ZERO } else { Duration::from_secs(5) };
+            wanted.contains_key(key) || now.duration_since(slot.last_used) <= grace
+        });
+        let ready: Vec<String> = fresh
+            .iter()
+            .filter(|(_, (inp, t))| inp.latest().is_some() || t.elapsed() > Duration::from_secs(3))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in ready {
+            if let Some((inp, _)) = fresh.remove(&k) {
+                if let Some(slot) = inputs.get_mut(&k) {
+                    slot.input = inp;
+                }
+            }
+        }
+        fresh.retain(|k, _| inputs.contains_key(k));
         *shared.inputs.lock() = inputs.iter().map(|(k, s)| (k.clone(), s.input.state.lock().clone())).collect();
 
         // Pictures.
@@ -507,6 +585,29 @@ fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
         generation += 1;
         let program_small = Arc::new(program.half());
         *shared.display.lock() = Display { preview: Some(Arc::new(preview)), program: Some(program_small), generation };
+
+        // One scene thumbnail per tick. Active scenes refresh twice a second;
+        // others only when they change, so they keep the last camera picture.
+        if !project.scenes.is_empty() {
+            thumb_next %= project.scenes.len();
+            let scene = &project.scenes[thumb_next];
+            thumb_next += 1;
+            let active = scene.id == preview_id || scene.id == program_id;
+            let due = match thumb_scenes.get(&scene.id) {
+                None => true,
+                Some((old, at)) => old != scene || (active && at.elapsed() > Duration::from_millis(500)),
+            };
+            if due {
+                let tw = 256u32;
+                let th = ((tw as u64 * c.height as u64) / c.width.max(1) as u64).max(1) as u32;
+                let mut thumb = Frame::new(tw, th);
+                composite(&project, &scene.id, &provider, &mut thumb, true);
+                shared.thumbs.lock().insert(scene.id.clone(), Arc::new(thumb));
+                shared.thumbs_generation.fetch_add(1, Ordering::SeqCst);
+                thumb_scenes.insert(scene.id.clone(), (scene.clone(), Instant::now()));
+            }
+            thumb_scenes.retain(|id, _| project.scene(id).is_some());
+        }
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         last_render_ms = last_render_ms * 0.9 + ms * 0.1;
         {
@@ -567,7 +668,7 @@ mod tests {
     fn needed_inputs_cover_nested_scenes() {
         let mut p = Project::default();
         let mut inner = Scene::new("inner", "Inner");
-        inner.layers.push(Layer::new("cam", "cam", SourceKind::Camera { device: "C".into() }));
+        inner.layers.push(Layer::new("cam", "cam", SourceKind::Camera { device: "C".into(), moniker: String::new() }));
         p.scenes.push(inner);
         p.scenes[0].layers.push(Layer::new("n", "n", SourceKind::Scene { scene_id: "inner".into() }));
         let n = needed_inputs(&p, &["scene-1"]);

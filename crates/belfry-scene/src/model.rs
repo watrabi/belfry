@@ -93,6 +93,8 @@ pub struct TextStyle {
     /// Background fill behind the text, 0xRRGGBBAA. Alpha 0 means none.
     pub background: u32,
     pub align: TextAlign,
+    #[serde(default)]
+    pub bold: bool,
 }
 
 impl Default for TextStyle {
@@ -106,6 +108,7 @@ impl Default for TextStyle {
             outline: 0.0,
             background: 0,
             align: TextAlign::Left,
+            bold: false,
         }
     }
 }
@@ -116,7 +119,14 @@ impl Default for TextStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceKind {
-    Camera { device: String },
+    Camera {
+        device: String,
+        /// The device's Windows moniker as XSplit saved it
+        /// (`@device:pnp:\\?\...`). Picks one input of a multi-input card
+        /// such as a DeckLink Quad, whose inputs share one friendly name.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        moniker: String,
+    },
     AudioInput { device: String },
     Screen { display: String, show_cursor: bool },
     Window { title: String, executable: String },
@@ -143,7 +153,13 @@ impl SourceKind {
     /// layers that show the same camera share one capture.
     pub fn input_key(&self) -> Option<String> {
         Some(match self {
-            SourceKind::Camera { device } => format!("camera:{device}"),
+            SourceKind::Camera { device, moniker } => {
+                if moniker.is_empty() {
+                    format!("camera:{device}")
+                } else {
+                    format!("camera:{moniker}")
+                }
+            }
             SourceKind::AudioInput { device } => format!("audio:{device}"),
             SourceKind::Screen { display, show_cursor } => format!("screen:{display}:{show_cursor}"),
             SourceKind::Window { title, executable } => format!("window:{title}:{executable}"),

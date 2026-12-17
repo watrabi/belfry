@@ -48,7 +48,7 @@ fn sermon_scene_devices_and_nesting() {
     let s = &r.project.scenes[1];
     let cam = &s.layers[0];
     assert_eq!(cam.name, "Pulpit camera");
-    assert_eq!(cam.source, SourceKind::Camera { device: "Logitech BRIO".into() });
+    assert_eq!(cam.source, SourceKind::Camera { device: "Logitech BRIO".into(), moniker: String::new() });
     assert!(cam.keep_aspect);
     assert!((cam.crop.left - 0.05).abs() < 1e-6 && (cam.crop.right - 0.05).abs() < 1e-6);
 

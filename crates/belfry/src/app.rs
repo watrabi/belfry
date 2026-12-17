@@ -1,6 +1,8 @@
-//! The Belfry window: preview on the left, live on the right, scenes,
-//! layers, properties and the audio mixer underneath.
+//! The Belfry window, laid out like XSplit Broadcaster: the preview and live
+//! stages on top, the audio strip and source list bottom left, scene tiles
+//! bottom right and a status bar along the bottom.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,10 +14,17 @@ use belfry_scene::{GlobalAudio, ImportNote, Layer, Project, Rect as NRect, Scene
 use eframe::egui::{self, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use parking_lot::Mutex;
 
-use crate::settings::{AppSettings, TransitionKind};
+use crate::settings::{AppSettings, TransitionKind, Workspace};
 use crate::ui_util::{color_edit, db_label, fit_rect, format_duration, meter};
 
 const PROJECT_EXT: &str = "belfry.json";
+
+// XSplit-like colours.
+const ACCENT: Color32 = Color32::from_rgb(0, 153, 229);
+const LIVE_RED: Color32 = Color32::from_rgb(226, 52, 52);
+const PANEL_BG: Color32 = Color32::from_rgb(30, 31, 34);
+const HEADER_BG: Color32 = Color32::from_rgb(40, 41, 46);
+const STAGE_BG: Color32 = Color32::from_rgb(19, 19, 21);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Handle {
@@ -104,6 +113,17 @@ pub struct BelfryApp {
     error: Option<String>,
     reveal_keys: bool,
     allow_close: bool,
+    show_props: bool,
+    show_mixer: bool,
+    clipboard: Option<Layer>,
+    finish_rename: bool,
+    scene_tex: HashMap<String, TextureHandle>,
+    thumb_frames: HashMap<String, Arc<belfry_engine::Frame>>,
+    last_thumbs_gen: u64,
+    display_frames: u32,
+    display_since: Instant,
+    display_fps: f32,
+    sys: Arc<Mutex<SysStats>>,
 }
 
 fn now_stamp() -> String {
@@ -112,9 +132,9 @@ fn now_stamp() -> String {
 
 impl BelfryApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.selection.bg_fill = Color32::from_rgb(52, 98, 160);
-        cc.egui_ctx.set_visuals(visuals);
+        apply_theme(&cc.egui_ctx);
+        let sys = Arc::new(Mutex::new(SysStats::default()));
+        spawn_sys_monitor(sys.clone());
 
         let settings = AppSettings::load();
         let ffmpeg = (!settings.ffmpeg_path.trim().is_empty()).then(|| PathBuf::from(settings.ffmpeg_path.trim()));
@@ -146,6 +166,17 @@ impl BelfryApp {
             error: None,
             reveal_keys: false,
             allow_close: false,
+            show_props: false,
+            show_mixer: false,
+            clipboard: None,
+            finish_rename: false,
+            scene_tex: HashMap::new(),
+            thumb_frames: HashMap::new(),
+            last_thumbs_gen: 0,
+            display_frames: 0,
+            display_since: Instant::now(),
+            display_fps: 0.0,
+            sys,
         };
         app.apply_engine_settings();
         app.set_project(Project::default(), None);
@@ -159,7 +190,10 @@ impl BelfryApp {
 
     fn apply_engine_settings(&mut self) {
         *self.engine.shared.transition.lock() = self.settings.transition();
-        self.engine.shared.swap_on_take.store(self.settings.swap_on_take, std::sync::atomic::Ordering::Relaxed);
+        // Swapping only makes sense with a preview stage.
+        let swap = self.settings.swap_on_take && self.settings.workspace == Workspace::Split;
+        self.engine.shared.swap_on_take.store(swap, std::sync::atomic::Ordering::Relaxed);
+        self.engine.shared.restart_media_on_live.store(self.settings.restart_media_on_live, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn refresh_devices(&mut self) {
@@ -217,6 +251,9 @@ impl BelfryApp {
         self.preview_tex = None;
         self.program_tex = None;
         self.last_generation = 0;
+        self.scene_tex.clear();
+        self.thumb_frames.clear();
+        self.last_thumbs_gen = 0;
     }
 
     fn mark_changed(&mut self) {
@@ -402,7 +439,7 @@ impl BelfryApp {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("New project").clicked() {
+                if ui.button("New presentation").clicked() {
                     ui.close();
                     self.guarded(&ctx, AfterDiscard::New);
                 }
@@ -410,7 +447,7 @@ impl BelfryApp {
                     ui.close();
                     self.guarded(&ctx, AfterDiscard::Open);
                 }
-                if ui.button("Import XSplit scenes…").clicked() {
+                if ui.button("Import XSplit presentation…").clicked() {
                     ui.close();
                     self.import_dialog();
                 }
@@ -424,23 +461,48 @@ impl BelfryApp {
                     self.save(true);
                 }
                 ui.separator();
-                if ui.button("Quit").clicked() {
+                if ui.button("Exit").clicked() {
                     ui.close();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button("View", |ui| {
+            ui.menu_button("Outputs", |ui| self.outputs_menu(ui));
+            ui.menu_button("Tools", |ui| {
+                if ui.button("Take screenshot").clicked() {
+                    ui.close();
+                    self.screenshot();
+                }
+                if ui.button("Audio mixer").clicked() {
+                    ui.close();
+                    self.show_mixer = true;
+                }
+                if ui.button("Refresh cameras and mics").clicked() {
+                    ui.close();
+                    self.refresh_devices();
+                }
+                ui.separator();
                 if ui.button("Settings…").clicked() {
                     ui.close();
                     self.show_settings = true;
                 }
+            });
+            ui.menu_button("View", |ui| {
+                ui.label(RichText::new("Workspace").weak());
+                let before = self.settings.workspace;
+                ui.radio_value(&mut self.settings.workspace, Workspace::Split, "Split mode (preview and live)");
+                ui.radio_value(&mut self.settings.workspace, Workspace::Classic, "Classic mode (one stage)");
+                if self.settings.workspace != before {
+                    ui.close();
+                    self.workspace_changed();
+                }
+                ui.separator();
+                if ui.button("Source properties").clicked() {
+                    ui.close();
+                    self.show_props = true;
+                }
                 if ui.button("Log").clicked() {
                     ui.close();
                     self.show_log = true;
-                }
-                if ui.button("Refresh devices").clicked() {
-                    ui.close();
-                    self.refresh_devices();
                 }
             });
             ui.menu_button("Help", |ui| {
@@ -455,56 +517,138 @@ impl BelfryApp {
                 None => format!("{} (not saved)", self.project.name),
             };
             ui.label(RichText::new(format!("{title}{}", if self.dirty { " •" } else { "" })).weak());
-        });
-    }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
-        let stats = self.engine.shared.output.lock().clone();
-        let streaming = stats.as_ref().map(|s| s.running).unwrap_or(false);
-        ui.horizontal(|ui| {
-            if streaming {
-                if ui.add(egui::Button::new(RichText::new("■ Stop streaming").strong()).fill(Color32::from_rgb(150, 30, 30))).clicked() {
-                    self.pending = Pending::StopStream;
-                }
-            } else if ui.add(egui::Button::new(RichText::new("● Start streaming").strong()).fill(Color32::from_rgb(30, 110, 50))).clicked() {
-                self.start_stream();
-            }
-            if ui.button("📷 Screenshot").on_hover_text("Save a picture of the live output").clicked() {
-                self.screenshot();
-            }
-            ui.separator();
-            let enabled: Vec<&str> = self.settings.destinations.iter().filter(|d| d.enabled).map(|d| d.name.as_str()).collect();
-            ui.label(if enabled.is_empty() { "No destinations on".to_string() } else { format!("To: {}", enabled.join(", ")) });
-            if self.settings.record_when_live {
-                ui.label("+ recording");
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let es = self.engine.shared.stats.lock().clone();
-                ui.label(RichText::new(format!("render {:.1} ms", es.render_ms)).weak());
-                if let Some(s) = &stats {
-                    if s.running {
-                        let secs = s.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        let rate = if s.kbps > 0.0 { format!("{:.0} kb/s  ", s.kbps) } else { String::new() };
-                        ui.label(RichText::new(format!("{rate}{:.0} fps", s.fps)).monospace());
-                        if s.dropped_ticks > 0 {
-                            ui.label(RichText::new(format!("{} frames dropped", s.dropped_ticks)).color(Color32::YELLOW));
-                        }
-                        ui.label(RichText::new(format!("● LIVE {}", format_duration(secs))).color(Color32::from_rgb(240, 70, 60)).strong());
-                    }
-                    for f in &s.failed {
-                        ui.label(RichText::new(format!("⚠ {f} disconnected")).color(Color32::YELLOW));
-                    }
-                    if !s.running {
-                        if let Some(x) = &s.exited {
-                            ui.label(RichText::new(format!("Stream ended: {x}")).color(Color32::YELLOW)).on_hover_text("See View > Log for details");
-                        }
-                    }
+                self.stream_button(ui);
+                ui.add_space(6.0);
+                let c = self.project.canvas;
+                if ui.add(egui::Button::new(RichText::new(format!("{}×{}  {} fps", c.width, c.height, c.fps)).small()).frame(false)).on_hover_text("Stage resolution and frame rate (change in Settings)").clicked() {
+                    self.show_settings = true;
+                }
+                ui.separator();
+                let before = self.settings.workspace;
+                ui.selectable_value(&mut self.settings.workspace, Workspace::Classic, RichText::new("Classic").small()).on_hover_text("One stage: every change goes live straight away");
+                ui.selectable_value(&mut self.settings.workspace, Workspace::Split, RichText::new("Split").small()).on_hover_text("Preview stage beside the live stage, with Push Live");
+                if self.settings.workspace != before {
+                    self.workspace_changed();
                 }
             });
         });
     }
 
-    // ---------------------------------------------------------------- video
+    fn workspace_changed(&mut self) {
+        if self.settings.workspace == Workspace::Classic {
+            // One stage: edit whatever is live.
+            let program = self.program_scene();
+            if self.project.scene(&program).is_some() {
+                self.preview_scene = program;
+                self.selected_layer = None;
+                self.changed = true;
+            }
+        }
+        self.apply_engine_settings();
+        self.settings_changed = true;
+    }
+
+    fn outputs_menu(&mut self, ui: &mut Ui) {
+        let streaming = self.engine.is_streaming();
+        ui.label(RichText::new(if streaming { "Streaming to" } else { "Stream to" }).weak());
+        let mut changed = false;
+        if self.settings.destinations.is_empty() {
+            ui.label("No outputs set up yet");
+        }
+        for d in &mut self.settings.destinations {
+            let label = format!("{}  ({})", d.name, d.platform.label());
+            changed |= ui.add_enabled(!streaming, egui::Checkbox::new(&mut d.enabled, label)).changed();
+        }
+        changed |= ui.add_enabled(!streaming, egui::Checkbox::new(&mut self.settings.record_when_live, "Record to a file too")).changed();
+        if changed {
+            self.settings_changed = true;
+        }
+        ui.separator();
+        if streaming {
+            if ui.button("Stop streaming…").clicked() {
+                ui.close();
+                self.pending = Pending::StopStream;
+            }
+        } else if ui.button("Start streaming").clicked() {
+            ui.close();
+            self.start_stream();
+        }
+        if ui.button("Take screenshot").clicked() {
+            ui.close();
+            self.screenshot();
+        }
+        ui.separator();
+        if ui.button("Set up outputs…").clicked() {
+            ui.close();
+            self.show_settings = true;
+        }
+    }
+
+    fn stream_button(&mut self, ui: &mut Ui) {
+        let stats = self.engine.shared.output.lock().clone();
+        let running = stats.as_ref().map(|s| s.running).unwrap_or(false);
+        if running {
+            let secs = stats.as_ref().and_then(|s| s.started).map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let b = egui::Button::new(RichText::new(format!("■ Stop   LIVE {}", format_duration(secs))).strong().color(Color32::WHITE)).fill(LIVE_RED);
+            if ui.add(b).on_hover_text("Stop streaming").clicked() {
+                self.pending = Pending::StopStream;
+            }
+        } else {
+            let names: Vec<&str> = self.settings.destinations.iter().filter(|d| d.enabled).map(|d| d.name.as_str()).collect();
+            let tip = if names.is_empty() { "No outputs turned on yet: pick them in the Outputs menu".to_string() } else { format!("Go live on {}", names.join(", ")) };
+            let b = egui::Button::new(RichText::new("● Start streaming").strong().color(Color32::WHITE)).fill(Color32::from_rgb(150, 36, 36));
+            if ui.add(b).on_hover_text(tip).clicked() {
+                self.start_stream();
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let out = self.engine.shared.output.lock().clone();
+        let es = self.engine.shared.stats.lock().clone();
+        let sys = *self.sys.lock();
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let item = |ui: &mut Ui, k: &str, v: String| {
+                ui.label(RichText::new(k).small().weak());
+                ui.add_space(-10.0);
+                ui.label(RichText::new(v).small().monospace());
+            };
+            item(ui, "Display FPS", format!("{:.0}", self.display_fps));
+            let running = out.as_ref().map(|s| s.running).unwrap_or(false);
+            item(ui, "Output FPS", if running { format!("{:.0}", out.as_ref().map(|s| s.fps).unwrap_or(0.0)) } else { "–".into() });
+            if let Some(s) = out.as_ref().filter(|s| s.running) {
+                item(ui, "Bitrate", format!("{:.0} kb/s", s.kbps));
+                item(ui, "Dropped", format!("{}", s.dropped_ticks));
+            }
+            item(ui, "Render", format!("{:.1} ms", es.render_ms));
+            item(ui, "CPU", format!("{:.0}%", sys.cpu));
+            item(ui, "RAM", format!("{} MB", sys.mem_mb));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(s) = &out {
+                    if s.running {
+                        let secs = s.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                        ui.label(RichText::new(format!("● LIVE {}", format_duration(secs))).small().strong().color(LIVE_RED));
+                    }
+                    for f in &s.failed {
+                        ui.label(RichText::new(format!("⚠ {f} disconnected")).small().color(Color32::YELLOW));
+                    }
+                    if !s.running {
+                        if let Some(x) = &s.exited {
+                            ui.label(RichText::new(format!("Stream ended: {x}")).small().color(Color32::YELLOW)).on_hover_text("See View > Log for details");
+                        }
+                    }
+                }
+                if !running {
+                    ui.label(RichText::new("Not streaming").small().weak());
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- stages
 
     fn update_textures(&mut self, ctx: &egui::Context) {
         let display = self.engine.shared.display.lock().clone();
@@ -512,6 +656,7 @@ impl BelfryApp {
             return;
         }
         self.last_generation = display.generation;
+        self.display_frames += 1;
         let to_image = |f: &belfry_engine::Frame| egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.data);
         if let Some(f) = &display.preview {
             let img = to_image(f);
@@ -529,65 +674,174 @@ impl BelfryApp {
         }
     }
 
-    fn video_area(&mut self, ui: &mut Ui) {
-        let avail = ui.available_rect_before_wrap();
-        let gap = 16.0;
-        let controls_h = 40.0;
-        let half_w = (avail.width() - gap) / 2.0;
-        let cw = self.project.canvas.width as f32;
-        let ch = self.project.canvas.height as f32;
-        let left_area = Rect::from_min_size(avail.min + Vec2::new(0.0, 22.0), Vec2::new(half_w, avail.height() - controls_h - 22.0));
-        let right_area = Rect::from_min_size(avail.min + Vec2::new(half_w + gap, 22.0), Vec2::new(half_w, avail.height() - controls_h - 22.0));
-        let lrect = fit_rect(left_area, cw, ch);
-        let rrect = fit_rect(right_area, cw, ch);
-
-        let program_id = self.program_scene();
-        let preview_name = self.scene().map(|s| s.name.clone()).unwrap_or_default();
-        let program_name = self.project.scene(&program_id).map(|s| s.name.clone()).unwrap_or_default();
-        let painter = ui.painter().clone();
-        painter.text(Pos2::new(lrect.min.x, left_area.min.y - 4.0), egui::Align2::LEFT_BOTTOM, format!("PREVIEW  {preview_name}"), egui::FontId::proportional(14.0), Color32::from_rgb(120, 210, 130));
-        painter.text(Pos2::new(rrect.min.x, right_area.min.y - 4.0), egui::Align2::LEFT_BOTTOM, format!("LIVE  {program_name}"), egui::FontId::proportional(14.0), Color32::from_rgb(240, 90, 80));
-
-        for (rect, tex, border) in [(lrect, &self.preview_tex, Color32::from_rgb(60, 140, 70)), (rrect, &self.program_tex, Color32::from_rgb(170, 50, 45))] {
-            painter.rect_filled(rect, 0.0, Color32::BLACK);
-            if let Some(t) = tex {
-                painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    fn update_thumbs(&mut self, ctx: &egui::Context) {
+        let g = self.engine.shared.thumbs_generation.load(std::sync::atomic::Ordering::Relaxed);
+        if g == self.last_thumbs_gen {
+            return;
+        }
+        self.last_thumbs_gen = g;
+        let thumbs = self.engine.shared.thumbs.lock().clone();
+        for (id, f) in thumbs {
+            if self.thumb_frames.get(&id).map(|old| Arc::ptr_eq(old, &f)).unwrap_or(false) {
+                continue;
             }
-            painter.rect_stroke(rect, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Outside);
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.data);
+            match self.scene_tex.get_mut(&id) {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => {
+                    let t = ctx.load_texture(format!("thumb-{id}"), img, TextureOptions::LINEAR);
+                    self.scene_tex.insert(id.clone(), t);
+                }
+            }
+            self.thumb_frames.insert(id, f);
         }
-        if let Some(p) = self.engine.shared.stats.lock().transition_progress {
-            let bar = Rect::from_min_size(Pos2::new(rrect.min.x, rrect.max.y + 2.0), Vec2::new(rrect.width() * p, 3.0));
-            painter.rect_filled(bar, 0.0, Color32::from_rgb(240, 90, 80));
+        let project = &self.project;
+        self.scene_tex.retain(|id, _| project.scene(id).is_some());
+        self.thumb_frames.retain(|id, _| project.scene(id).is_some());
+    }
+
+    fn push_live(&mut self) {
+        self.sync_engine();
+        self.engine.take();
+    }
+
+    /// Draw a stage: black canvas, the picture, a coloured edge and a label strip above it.
+    fn draw_stage(&self, ui: &Ui, rect: Rect, tex: &Option<TextureHandle>, title: &str, scene_name: &str, live: bool) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        if let Some(t) = tex {
+            painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        let edge = if live { Stroke::new(2.0, LIVE_RED) } else { Stroke::new(1.5, ACCENT) };
+        painter.rect_stroke(rect, 0.0, edge, egui::StrokeKind::Outside);
+        let strip = Rect::from_min_max(Pos2::new(rect.min.x - 2.0, rect.min.y - 24.0), Pos2::new(rect.max.x + 2.0, rect.min.y - 2.0));
+        let fill = if live { Color32::from_rgb(120, 24, 24) } else { Color32::from_rgb(0, 72, 112) };
+        painter.rect_filled(strip, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
+        let font = egui::FontId::proportional(12.5);
+        let t = painter.text(Pos2::new(strip.min.x + 8.0, strip.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::new(12.5, egui::FontFamily::Proportional), Color32::WHITE);
+        painter.text(Pos2::new(t.max.x + 10.0, strip.center().y), egui::Align2::LEFT_CENTER, scene_name, font, Color32::from_gray(225));
+        if live && self.engine.is_streaming() {
+            painter.text(Pos2::new(strip.max.x - 8.0, strip.center().y), egui::Align2::RIGHT_CENTER, "● ON AIR", egui::FontId::proportional(12.0), Color32::WHITE);
+        }
+    }
+
+    fn stage_area(&mut self, ui: &mut Ui) {
+        let avail = ui.available_rect_before_wrap();
+        let (cw, ch) = (self.project.canvas.width as f32, self.project.canvas.height as f32);
+        let program_id = self.program_scene();
+        let program_name = self.project.scene(&program_id).map(|s| s.name.clone()).unwrap_or_default();
+        let preview_name = self.scene().map(|s| s.name.clone()).unwrap_or_default();
+        let top = 30.0;
+        let bottom = 40.0;
+        let take_key = ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
+
+        if self.settings.workspace == Workspace::Classic {
+            let area = Rect::from_min_max(avail.min + Vec2::new(12.0, top), avail.max - Vec2::new(12.0, bottom));
+            let r = top_align(fit_rect(area, cw, ch), area);
+            self.draw_stage(ui, r, &self.program_tex.clone(), "STAGE", &program_name, true);
+            self.preview_interaction(ui, r);
+            let foot = Rect::from_min_max(Pos2::new(r.min.x, r.max.y + 8.0), Pos2::new(r.max.x, avail.max.y));
+            let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::left_to_right(egui::Align::Min)));
+            fui.label(RichText::new("Classic mode: clicking a scene puts it live, and changes show live straight away.").small().weak());
+            fui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                self.transition_controls(ui, false);
+            });
+            return;
         }
 
+        let mid_w = 128.0;
+        let half_w = ((avail.width() - mid_w - 24.0) / 2.0).max(50.0);
+        let stage_h = avail.height() - top - bottom;
+        let left_area = Rect::from_min_size(avail.min + Vec2::new(12.0, top), Vec2::new(half_w, stage_h));
+        let right_area = Rect::from_min_size(Pos2::new(left_area.max.x + mid_w, left_area.min.y), Vec2::new(half_w, stage_h));
+        // Keep the stages under their labels rather than centred in the space.
+        let lrect = top_align(fit_rect(left_area, cw, ch), left_area);
+        let rrect = top_align(fit_rect(right_area, cw, ch), right_area);
+        self.draw_stage(ui, lrect, &self.preview_tex.clone(), "PREVIEW", &preview_name, false);
+        self.draw_stage(ui, rrect, &self.program_tex.clone(), "LIVE", &program_name, true);
+        if let Some(p) = self.engine.shared.stats.lock().transition_progress {
+            let bar = Rect::from_min_size(Pos2::new(rrect.min.x, rrect.max.y + 3.0), Vec2::new(rrect.width() * p, 3.0));
+            ui.painter().rect_filled(bar, 0.0, LIVE_RED);
+        }
         self.preview_interaction(ui, lrect);
 
-        // Controls under the displays.
-        let y = left_area.max.y + 8.0;
-        let ctrl = Rect::from_min_max(Pos2::new(avail.min.x, y), Pos2::new(avail.max.x, avail.max.y));
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let go = cui.add(egui::Button::new(RichText::new("Go live ▶").strong().size(16.0)).min_size(Vec2::new(130.0, 30.0))).on_hover_text("Put the preview on air (Ctrl+Enter)");
-        let take_key = cui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
-        if go.clicked() || take_key {
-            self.sync_engine();
-            self.engine.take();
+        // Between the stages: Push Live and the transition.
+        let mid = Rect::from_min_max(Pos2::new(left_area.max.x + 8.0, lrect.min.y), Pos2::new(right_area.min.x - 8.0, lrect.max.y));
+        let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Center)));
+        mui.add_space(((mid.height() - 150.0) / 2.0).max(0.0));
+        let same = self.preview_scene == program_id;
+        let push = egui::Button::new(RichText::new("Push Live ▶").strong().size(14.0).color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(mid.width(), 38.0));
+        let r = mui.add_enabled(!same, push).on_hover_text("Put the preview scene live (Ctrl+Enter)").on_disabled_hover_text("The preview scene is already live");
+        if r.clicked() || take_key {
+            self.push_live();
         }
-        cui.label("Transition:");
-        let mut changed = false;
-        egui::ComboBox::from_id_salt("transition").selected_text(match self.settings.transition {
-            TransitionKind::Cut => "Cut",
-            TransitionKind::Fade => "Fade",
-        }).show_ui(&mut cui, |ui| {
-            changed |= ui.selectable_value(&mut self.settings.transition, TransitionKind::Cut, "Cut").changed();
-            changed |= ui.selectable_value(&mut self.settings.transition, TransitionKind::Fade, "Fade").changed();
+        mui.add_space(8.0);
+        self.transition_controls(&mut mui, true);
+
+        // Under the preview: pick the next scene.
+        let foot = Rect::from_min_max(Pos2::new(lrect.min.x, lrect.max.y + 8.0), Pos2::new(lrect.max.x, avail.max.y));
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::left_to_right(egui::Align::Min)));
+        fui.label(RichText::new("Change Preview scene to").small());
+        let mut pick: Option<String> = None;
+        egui::ComboBox::from_id_salt("preview_pick").width(200.0).selected_text(&preview_name).show_ui(&mut fui, |ui| {
+            for s in &self.project.scenes {
+                if ui.selectable_label(s.id == self.preview_scene, &s.name).clicked() {
+                    pick = Some(s.id.clone());
+                }
+            }
         });
-        if self.settings.transition == TransitionKind::Fade {
-            changed |= cui.add(egui::DragValue::new(&mut self.settings.fade_ms).range(100..=5000).speed(10).suffix(" ms")).changed();
+        if let Some(id) = pick {
+            self.set_preview(id);
         }
-        changed |= cui.checkbox(&mut self.settings.swap_on_take, "Swap").on_hover_text("After going live, put the old live scene in the preview").changed();
+        // Under the live stage.
+        let foot = Rect::from_min_max(Pos2::new(rrect.min.x, rrect.max.y + 8.0), Pos2::new(rrect.max.x, avail.max.y));
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::right_to_left(egui::Align::Min)));
+        if lui.small_button("📷 Screenshot").on_hover_text("Save a picture of the live stage").clicked() {
+            self.screenshot();
+        }
+    }
+
+    fn transition_controls(&mut self, ui: &mut Ui, stacked: bool) {
+        let mut changed = false;
+        let w = if stacked { ui.available_width() } else { 90.0 };
+        if stacked {
+            ui.label(RichText::new("Transition").small().weak());
+        }
+        egui::ComboBox::from_id_salt("transition")
+            .width(w)
+            .selected_text(match self.settings.transition {
+                TransitionKind::Cut => "Cut",
+                TransitionKind::Fade => "Fade",
+            })
+            .show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut self.settings.transition, TransitionKind::Cut, "Cut").changed();
+                changed |= ui.selectable_value(&mut self.settings.transition, TransitionKind::Fade, "Fade").changed();
+            });
+        if self.settings.transition == TransitionKind::Fade {
+            changed |= ui.add(egui::DragValue::new(&mut self.settings.fade_ms).range(100..=5000).speed(10).suffix(" ms")).on_hover_text("How long the fade takes").changed();
+        }
+        if stacked {
+            changed |= ui.checkbox(&mut self.settings.swap_on_take, "Swap").on_hover_text("After Push Live, put the old live scene in the preview").changed();
+        } else if !stacked {
+            ui.label(RichText::new("Transition").small().weak());
+        }
         if changed {
             self.apply_engine_settings();
             self.settings_changed = true;
+        }
+    }
+
+    fn set_preview(&mut self, id: String) {
+        if self.settings.workspace == Workspace::Classic {
+            self.preview_scene = id.clone();
+            self.selected_layer = None;
+            self.changed = true;
+            self.sync_engine();
+            self.engine.go_live_with(&id);
+        } else if id != self.preview_scene {
+            self.preview_scene = id;
+            self.selected_layer = None;
+            self.changed = true;
         }
     }
 
@@ -615,11 +869,14 @@ impl BelfryApp {
                 }
             }
         }
-        if resp.clicked() {
+        if resp.clicked() || resp.double_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let n = to_norm(pos);
                 self.selected_layer = self.scene().and_then(|s| s.hit_test(n.x, n.y)).map(|l| l.id.clone());
             }
+        }
+        if resp.double_clicked() && self.selected_layer.is_some() {
+            self.show_props = true;
         }
         if resp.dragged() {
             if let (Some(d), Some(pos)) = (&self.drag, resp.interact_pointer_pos()) {
@@ -706,112 +963,208 @@ impl BelfryApp {
 
     // ---------------------------------------------------------------- scenes
 
+    fn add_scene(&mut self) {
+        let id = self.project.new_id("scene");
+        let n = self.project.scenes.len() + 1;
+        self.project.scenes.push(Scene::new(id.clone(), format!("Scene {n}")));
+        self.mark_changed();
+        self.set_preview(id);
+    }
+
+    fn duplicate_scene(&mut self, id: &str) {
+        let Some(s) = self.project.scene(id).cloned() else { return };
+        let mut copy = s.clone();
+        copy.id = self.project.new_id("scene");
+        copy.name = format!("{} copy", s.name);
+        copy.layers.clear();
+        let idx = self.project.scenes.iter().position(|x| x.id == s.id).unwrap_or(0);
+        self.project.scenes.insert(idx + 1, copy.clone());
+        for mut l in s.layers {
+            l.id = self.project.new_id("layer");
+            if let Some(c) = self.project.scene_mut(&copy.id) {
+                c.layers.push(l);
+            }
+        }
+        self.mark_changed();
+        self.set_preview(copy.id);
+    }
+
     fn scenes_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Scenes");
         let program = self.program_scene();
+        let split = self.settings.workspace == Workspace::Split;
+        section_header(ui, "Scenes", if split { "Click to preview, double-click to go live" } else { "Click a scene to put it live" });
+        let (cw, ch) = (self.project.canvas.width as f32, self.project.canvas.height as f32);
+        let tile_w = 148.0;
+        let thumb_h = tile_w * ch / cw;
+        let tile_h = thumb_h + 22.0;
+        let mut preview: Option<String> = None;
         let mut go_live: Option<String> = None;
-        let mut set_preview: Option<String> = None;
-        egui::ScrollArea::vertical().id_salt("scenes").max_height(ui.available_height() - 34.0).show(ui, |ui| {
-            for s in &self.project.scenes {
-                let mut text = RichText::new(&s.name);
-                if s.id == program {
-                    text = text.color(Color32::from_rgb(240, 90, 80));
-                }
-                ui.horizontal(|ui| {
-                    let dot = if s.id == program { "●" } else { " " };
-                    ui.label(RichText::new(dot).color(Color32::from_rgb(240, 90, 80)));
-                    if let Some((id, name)) = &mut self.renaming {
-                        if *id == s.id {
-                            let r = ui.text_edit_singleline(name);
-                            r.request_focus();
-                            return;
+        let mut rename: Option<String> = None;
+        let mut duplicate: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut shift: Option<(usize, isize)> = None;
+        let mut add = false;
+        let n = self.project.scenes.len();
+        egui::ScrollArea::vertical().id_salt("scenes").auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                for (i, s) in self.project.scenes.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                    let thumb = Rect::from_min_size(rect.min, Vec2::new(tile_w, thumb_h));
+                    let painter = ui.painter_at(rect.expand(3.0));
+                    painter.rect_filled(thumb, 0.0, Color32::BLACK);
+                    match self.scene_tex.get(&s.id) {
+                        Some(t) => {
+                            painter.image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            painter.text(thumb.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(14.0), Color32::from_gray(90));
                         }
                     }
-                    let r = ui.selectable_label(s.id == self.preview_scene, text).on_hover_text("Click to preview, double-click to go live");
-                    if r.double_clicked() {
-                        go_live = Some(s.id.clone());
-                    } else if r.clicked() {
-                        set_preview = Some(s.id.clone());
+                    let is_live = s.id == program;
+                    let is_prev = split && s.id == self.preview_scene;
+                    let edge = if is_live {
+                        Stroke::new(2.5, LIVE_RED)
+                    } else if is_prev {
+                        Stroke::new(2.0, ACCENT)
+                    } else if resp.hovered() {
+                        Stroke::new(1.0, Color32::from_gray(150))
+                    } else {
+                        Stroke::new(1.0, Color32::from_gray(60))
+                    };
+                    painter.rect_stroke(thumb, 0.0, edge, egui::StrokeKind::Outside);
+                    if is_live {
+                        let badge = Rect::from_min_size(thumb.min + Vec2::new(4.0, 4.0), Vec2::new(32.0, 15.0));
+                        painter.rect_filled(badge, 2.0, LIVE_RED);
+                        painter.text(badge.center(), egui::Align2::CENTER_CENTER, "LIVE", egui::FontId::proportional(10.0), Color32::WHITE);
+                    } else if is_prev {
+                        let badge = Rect::from_min_size(thumb.min + Vec2::new(4.0, 4.0), Vec2::new(52.0, 15.0));
+                        painter.rect_filled(badge, 2.0, ACCENT);
+                        painter.text(badge.center(), egui::Align2::CENTER_CENTER, "PREVIEW", egui::FontId::proportional(10.0), Color32::WHITE);
                     }
-                });
-            }
+                    let name_rect = Rect::from_min_max(Pos2::new(rect.min.x, thumb.max.y + 2.0), rect.max);
+                    let mut editing = false;
+                    if let Some((rid, name)) = &mut self.renaming {
+                        if *rid == s.id {
+                            editing = true;
+                            // A child Ui, so the edit box doesn't push the next tile along.
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                            let r = child.add(egui::TextEdit::singleline(name).desired_width(name_rect.width()));
+                            if !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() {
+                                self.finish_rename = true;
+                            }
+                        }
+                    }
+                    if !editing {
+                        let col = if is_live { Color32::from_rgb(255, 150, 150) } else { ui.visuals().text_color() };
+                        let job = egui::text::LayoutJob {
+                            wrap: egui::text::TextWrapping::truncate_at_width(tile_w - 4.0),
+                            ..egui::text::LayoutJob::simple_singleline(s.name.clone(), egui::FontId::proportional(12.5), col)
+                        };
+                        let galley = ui.painter().layout_job(job);
+                        painter.galley(Pos2::new(name_rect.min.x + 2.0, name_rect.center().y - galley.size().y / 2.0), galley, col);
+                    }
+                    let resp = resp.on_hover_text(&s.name);
+                    if resp.double_clicked() {
+                        go_live = Some(s.id.clone());
+                    } else if resp.clicked() {
+                        preview = Some(s.id.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if split && ui.button("Put live").clicked() {
+                            go_live = Some(s.id.clone());
+                            ui.close();
+                        }
+                        if ui.button("Rename").clicked() {
+                            rename = Some(s.id.clone());
+                            ui.close();
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            duplicate = Some(s.id.clone());
+                            ui.close();
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("Move left")).clicked() {
+                            shift = Some((i, -1));
+                            ui.close();
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("Move right")).clicked() {
+                            shift = Some((i, 1));
+                            ui.close();
+                        }
+                        ui.separator();
+                        let can = n > 1 && !is_live;
+                        if ui.add_enabled(can, egui::Button::new("Delete scene…")).on_disabled_hover_text("You can't delete the live scene or the last scene").clicked() {
+                            delete = Some(s.id.clone());
+                            ui.close();
+                        }
+                    });
+                }
+                // The "add scene" tile.
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                let thumb = Rect::from_min_size(rect.min, Vec2::new(tile_w, thumb_h));
+                let col = if resp.hovered() { Color32::from_gray(170) } else { Color32::from_gray(90) };
+                ui.painter().rect_stroke(thumb, 2.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                ui.painter().text(thumb.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(28.0), col);
+                ui.painter().text(Pos2::new(rect.min.x + 2.0, thumb.max.y + 12.0), egui::Align2::LEFT_CENTER, "Add scene", egui::FontId::proportional(12.5), col);
+                if resp.on_hover_text("Add a new empty scene").clicked() {
+                    add = true;
+                }
+            });
         });
-        // Finish renaming on Enter or click away.
+
+        // Finish renaming on Enter, Esc or clicking away.
         if let Some((id, name)) = self.renaming.clone() {
             let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-            if enter {
-                if let Some(s) = self.project.scene_mut(&id) {
-                    if !name.trim().is_empty() {
+            if esc {
+                self.renaming = None;
+            } else if enter || self.finish_rename {
+                if !name.trim().is_empty() {
+                    if let Some(s) = self.project.scene_mut(&id) {
                         s.name = name.trim().to_string();
+                    } else if let Some(l) = self.scene_mut().and_then(|s| s.layer_mut(&id)) {
+                        l.name = name.trim().to_string();
                     }
                 }
                 self.renaming = None;
                 self.mark_changed();
-            } else if esc {
-                self.renaming = None;
             }
         }
-        if let Some(id) = set_preview {
-            self.preview_scene = id;
-            self.selected_layer = None;
-            self.changed = true;
+        self.finish_rename = false;
+
+        if let Some(id) = preview {
+            self.set_preview(id);
         }
         if let Some(id) = go_live {
             self.preview_scene = id.clone();
+            self.selected_layer = None;
             self.changed = true;
             self.sync_engine();
             self.engine.go_live_with(&id);
         }
-        ui.horizontal(|ui| {
-            if ui.button("➕").on_hover_text("New scene").clicked() {
-                let id = self.project.new_id("scene");
-                let n = self.project.scenes.len() + 1;
-                self.project.scenes.push(Scene::new(id.clone(), format!("Scene {n}")));
-                self.preview_scene = id;
-                self.mark_changed();
-            }
-            if ui.button("⧉").on_hover_text("Duplicate scene").clicked() {
-                if let Some(s) = self.scene().cloned() {
-                    let mut copy = s.clone();
-                    copy.id = self.project.new_id("scene");
-                    copy.name = format!("{} copy", s.name);
-                    copy.layers.clear();
-                    let idx = self.project.scenes.iter().position(|x| x.id == s.id).unwrap_or(0);
-                    self.project.scenes.insert(idx + 1, copy.clone());
-                    for mut l in s.layers {
-                        l.id = self.project.new_id("layer");
-                        if let Some(c) = self.project.scene_mut(&copy.id) {
-                            c.layers.push(l);
-                        }
-                    }
-                    self.preview_scene = copy.id;
-                    self.mark_changed();
-                }
-            }
-            if ui.button("✏").on_hover_text("Rename scene").clicked() {
-                if let Some(s) = self.scene() {
-                    self.renaming = Some((s.id.clone(), s.name.clone()));
-                }
-            }
-            let idx = self.project.scenes.iter().position(|x| x.id == self.preview_scene);
-            if ui.add_enabled(idx.map(|i| i > 0).unwrap_or(false), egui::Button::new("⏶")).on_hover_text("Move up").clicked() {
-                let i = idx.unwrap();
-                self.project.scenes.swap(i, i - 1);
-                self.mark_changed();
-            }
-            if ui.add_enabled(idx.map(|i| i + 1 < self.project.scenes.len()).unwrap_or(false), egui::Button::new("⏷")).on_hover_text("Move down").clicked() {
-                let i = idx.unwrap();
-                self.project.scenes.swap(i, i + 1);
-                self.mark_changed();
-            }
-            let can_delete = self.project.scenes.len() > 1 && self.preview_scene != program;
-            if ui.add_enabled(can_delete, egui::Button::new("🗑")).on_hover_text("Delete scene").on_disabled_hover_text("You can't delete the live scene or the last scene").clicked() {
-                self.pending = Pending::DeleteScene(self.preview_scene.clone());
-            }
-        });
+        if let Some(id) = rename {
+            let name = self.project.scene(&id).map(|s| s.name.clone()).unwrap_or_default();
+            self.renaming = Some((id, name));
+        }
+        if let Some(id) = duplicate {
+            self.duplicate_scene(&id);
+        }
+        if let Some((i, d)) = shift {
+            let j = (i as isize + d) as usize;
+            self.project.scenes.swap(i, j);
+            self.mark_changed();
+        }
+        if let Some(id) = delete {
+            self.pending = Pending::DeleteScene(id);
+        }
+        if add {
+            self.add_scene();
+        }
     }
 
-    // ---------------------------------------------------------------- layers
+    // ---------------------------------------------------------------- sources
 
     fn add_layer(&mut self, name: &str, source: SourceKind) {
         let id = self.project.new_id("layer");
@@ -838,6 +1191,285 @@ impl BelfryApp {
         }
     }
 
+    fn copy_selected_layer(&mut self) {
+        let sel = self.selected_layer.clone();
+        if let Some(l) = sel.and_then(|id| self.scene().and_then(|s| s.layer(&id)).cloned()) {
+            self.notify(format!("Copied \"{}\"", l.name));
+            self.clipboard = Some(l);
+        }
+    }
+
+    fn paste_layer(&mut self) {
+        let Some(mut l) = self.clipboard.clone() else { return };
+        l.id = self.project.new_id("layer");
+        let id = l.id.clone();
+        if let Some(s) = self.scene_mut() {
+            s.layers.push(l);
+        }
+        self.selected_layer = Some(id);
+        self.mark_changed();
+    }
+
+    fn restart_layer_media(&mut self, id: &str) {
+        let key = self.scene().and_then(|s| s.layer(id)).filter(|l| matches!(l.source, SourceKind::MediaFile { .. } | SourceKind::Playlist { .. })).and_then(|l| l.source.input_key());
+        if let Some(k) = key {
+            self.engine.restart_input(&k);
+        }
+    }
+
+
+    fn audio_strip(&mut self, ui: &mut Ui) {
+        let master = *self.engine.shared.master.lock();
+        let meters = self.engine.shared.meters.lock().clone();
+        let devices = self.devices.lock().clone().unwrap_or_default();
+        let mut changed = false;
+        egui::Frame::new().fill(HEADER_BG).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add_sized([96.0, 16.0], egui::Label::new(RichText::new("🔊 Live mix").strong()));
+                let w = (ui.available_width() - 190.0).max(60.0);
+                meter(ui, &master, w, false);
+                if ui.toggle_value(&mut self.monitoring, "🎧 Monitor").on_hover_text("Listen to the live mix on this computer").changed() {
+                    let dev = (!self.settings.monitor_device.is_empty()).then(|| self.settings.monitor_device.clone());
+                    self.engine.set_monitor(self.monitoring, dev);
+                }
+                if ui.button("Mixer…").on_hover_text("Every source's volume").clicked() {
+                    self.show_mixer = !self.show_mixer;
+                }
+            });
+            let mut remove = None;
+            for g in &mut self.project.global_audio {
+                ui.horizontal(|ui| {
+                    ui.add_sized([96.0, 16.0], egui::Label::new(format!("🎤 {}", g.name)).truncate()).on_hover_text(format!("{}: heard in every scene", g.name));
+                    let lbl = if g.muted { "🔇" } else { "🔊" };
+                    changed |= ui.toggle_value(&mut g.muted, lbl).on_hover_text("Mute").changed();
+                    ui.spacing_mut().slider_width = 90.0;
+                    changed |= ui.add(egui::Slider::new(&mut g.volume, 0.0..=2.0).show_value(false)).on_hover_text(db_label(g.volume)).changed();
+                    let lv = meters.iter().find(|m| matches!(&m.owner, MeterOwner::Global { id } if *id == g.id)).map(|m| m.levels).unwrap_or_default();
+                    let w = (ui.available_width() - 30.0).max(40.0);
+                    meter(ui, &lv, w, g.muted);
+                    if ui.small_button("✕").on_hover_text("Remove this mic").clicked() {
+                        remove = Some(g.id.clone());
+                    }
+                });
+            }
+            if let Some(id) = remove {
+                self.project.global_audio.retain(|g| g.id != id);
+                changed = true;
+            }
+            ui.menu_button(RichText::new("+ Always-on mic").small(), |ui| {
+                ui.label(RichText::new("Heard in every scene").weak());
+                if devices.audio.is_empty() {
+                    ui.label("No audio inputs found");
+                }
+                for d in &devices.audio {
+                    if ui.button(d).clicked() {
+                        ui.close();
+                        let id = self.project.new_id("audio");
+                        self.project.global_audio.push(GlobalAudio { id, name: d.clone(), device: d.clone(), volume: 1.0, muted: false });
+                        changed = true;
+                    }
+                }
+            });
+        });
+        if changed {
+            self.mark_changed();
+        }
+    }
+
+    fn sources_panel(&mut self, ui: &mut Ui) {
+        self.audio_strip(ui);
+        ui.add_space(4.0);
+        let scene_name = self.scene().map(|s| s.name.clone()).unwrap_or_default();
+        let hint = if self.settings.workspace == Workspace::Split { format!("in preview: {scene_name}") } else { format!("live: {scene_name}") };
+        section_header(ui, "Sources", &hint);
+        let Some(scene) = self.scene().cloned() else {
+            ui.label("No scene");
+            return;
+        };
+        let meters = self.engine.shared.meters.lock().clone();
+        let mut select: Option<String> = None;
+        let mut open_props = false;
+        let mut changed = false;
+        let mut restart: Option<String> = None;
+        let mut copy = false;
+        let mut remove = false;
+        let mut rename: Option<String> = None;
+        let list_h = (ui.available_height() - 34.0).max(40.0);
+        egui::Frame::new().fill(Color32::from_rgb(24, 24, 27)).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("sources").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                if scene.layers.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("  This scene is empty. Use Add Source below.").weak());
+                }
+                // Top layer first, like the stack you see.
+                for l in scene.layers.iter().rev() {
+                    let selected = self.selected_layer.as_deref() == Some(&l.id);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                    if selected {
+                        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0, 84, 132));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(44));
+                    }
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let mut vis = l.visible;
+                    if row.checkbox(&mut vis, "").on_hover_text("Show or hide").changed() {
+                        if let Some(x) = self.scene_mut().and_then(|s| s.layer_mut(&l.id)) {
+                            x.visible = vis;
+                        }
+                        changed = true;
+                    }
+                    row.add_sized([18.0, 18.0], egui::Label::new(RichText::new(source_icon(&l.source)).color(Color32::from_gray(190)))).on_hover_text(l.source.type_label());
+                    let mut editing = false;
+                    if let Some((rid, name)) = &mut self.renaming {
+                        if *rid == l.id {
+                            editing = true;
+                            let r = row.add(egui::TextEdit::singleline(name).desired_width(200.0));
+                            if !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() {
+                                self.finish_rename = true;
+                            }
+                        }
+                    }
+                    if !editing {
+                        let mut t = RichText::new(&l.name);
+                        if !l.visible {
+                            t = t.weak();
+                        }
+                        if selected {
+                            t = t.color(Color32::WHITE);
+                        }
+                        row.add(egui::Label::new(t).truncate().selectable(false));
+                    }
+                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut lock = l.locked;
+                        let lbl = if lock { "🔒" } else { "🔓" };
+                        if ui.add(egui::Button::new(RichText::new(lbl).small()).frame(false)).on_hover_text("Lock position").clicked() {
+                            lock = !lock;
+                            if let Some(x) = self.scene_mut().and_then(|s| s.layer_mut(&l.id)) {
+                                x.locked = lock;
+                            }
+                            changed = true;
+                        }
+                        if l.source.has_audio() {
+                            let lv = meters.iter().find(|m| matches!(&m.owner, MeterOwner::Layer { layer_id, .. } if *layer_id == l.id)).map(|m| m.levels).unwrap_or_default();
+                            meter(ui, &lv, 54.0, l.muted || !l.visible);
+                            let lbl = if l.muted { "🔇" } else { "🔊" };
+                            if ui.add(egui::Button::new(RichText::new(lbl).small()).frame(false)).on_hover_text("Mute").clicked() {
+                                if let Some(x) = self.scene_mut().and_then(|s| s.layer_mut(&l.id)) {
+                                    x.muted = !x.muted;
+                                }
+                                changed = true;
+                            }
+                        }
+                        if matches!(l.source, SourceKind::Unsupported { .. } | SourceKind::Browser { .. } | SourceKind::Ndi { .. }) {
+                            ui.label(RichText::new("⚠").color(Color32::YELLOW)).on_hover_text("Belfry can't show this yet; see its properties");
+                        }
+                    });
+                    if resp.double_clicked() {
+                        select = Some(l.id.clone());
+                        open_props = true;
+                    } else if resp.clicked() {
+                        select = Some(l.id.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        select = Some(l.id.clone());
+                        if ui.button("Settings…").clicked() {
+                            open_props = true;
+                            ui.close();
+                        }
+                        if ui.button("Rename").clicked() {
+                            rename = Some(l.id.clone());
+                            ui.close();
+                        }
+                        if ui.button("Copy").clicked() {
+                            copy = true;
+                            ui.close();
+                        }
+                        if matches!(l.source, SourceKind::MediaFile { .. } | SourceKind::Playlist { .. }) && ui.button("Restart video").clicked() {
+                            restart = Some(l.id.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Remove").clicked() {
+                            remove = true;
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(s) = select {
+            self.selected_layer = Some(s);
+        }
+        if open_props {
+            self.show_props = true;
+        }
+        if changed {
+            self.mark_changed();
+        }
+        if let Some(id) = restart {
+            self.restart_layer_media(&id);
+        }
+        if copy {
+            self.copy_selected_layer();
+        }
+        if remove {
+            self.remove_selected_layer();
+        }
+        if let Some(id) = rename {
+            let name = scene.layer(&id).map(|l| l.name.clone()).unwrap_or_default();
+            self.renaming = Some((id, name));
+        }
+
+        // XSplit's command buttons under the source list.
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.menu_button(RichText::new("Add Source ▾").strong(), |ui| self.add_source_menu(ui));
+            let sel = self.selected_layer.clone().filter(|id| scene.layer(id).is_some());
+            let has = sel.is_some();
+            let copy = ui.add_enabled(has, egui::Button::new("Copy")).on_hover_text("Copy this source").clicked();
+            let paste = ui.add_enabled(self.clipboard.is_some(), egui::Button::new("Paste")).on_hover_text("Paste the copied source into this scene").clicked();
+            let remove = ui.add_enabled(has, egui::Button::new("Remove")).clicked();
+            let rename = ui.add_enabled(has, egui::Button::new("Rename")).clicked();
+            let settings = ui.add_enabled(has, egui::Button::new("Settings")).on_hover_text("Source properties").clicked();
+            let up = ui.add_enabled(has, egui::Button::new("▲")).on_hover_text("Move up").clicked();
+            let down = ui.add_enabled(has, egui::Button::new("▼")).on_hover_text("Move down").clicked();
+            if copy {
+                self.copy_selected_layer();
+            }
+            if paste {
+                self.paste_layer();
+            }
+            if let Some(id) = sel {
+                if rename {
+                    let name = scene.layer(&id).map(|l| l.name.clone()).unwrap_or_default();
+                    self.renaming = Some((id.clone(), name));
+                }
+                if settings {
+                    self.show_props = true;
+                }
+                if up || down {
+                    if let Some(s) = self.scene_mut() {
+                        if up {
+                            s.raise(&id);
+                        } else {
+                            s.lower(&id);
+                        }
+                    }
+                    self.mark_changed();
+                }
+                if remove {
+                    self.remove_selected_layer();
+                }
+            }
+        });
+    }
+
+
     fn add_source_menu(&mut self, ui: &mut Ui) {
         let devices = self.devices.lock().clone().unwrap_or_default();
         ui.menu_button("Camera", |ui| {
@@ -847,7 +1479,7 @@ impl BelfryApp {
             for d in &devices.video {
                 if ui.button(d).clicked() {
                     ui.close();
-                    self.add_layer(d, SourceKind::Camera { device: d.clone() });
+                    self.add_layer(d, SourceKind::Camera { device: d.clone(), moniker: String::new() });
                 }
             }
         });
@@ -918,114 +1550,11 @@ impl BelfryApp {
         });
     }
 
-    fn layers_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Layers");
-        let Some(scene) = self.scene().cloned() else {
-            ui.label("No scene");
-            return;
-        };
-        let mut select: Option<String> = None;
-        let mut changed = false;
-        egui::ScrollArea::vertical().id_salt("layers").max_height(ui.available_height() - 34.0).show(ui, |ui| {
-            if scene.layers.is_empty() {
-                ui.label(RichText::new("This scene is empty. Add a source below.").weak());
-            }
-            // Top layer first, like the stack you see.
-            for l in scene.layers.iter().rev() {
-                ui.horizontal(|ui| {
-                    let mut vis = l.visible;
-                    if { let lbl = if vis { "👁" } else { "–" }; ui.toggle_value(&mut vis, lbl) }.on_hover_text("Show or hide").changed() {
-                        if let Some(x) = self.scene_mut().and_then(|s| s.layer_mut(&l.id)) {
-                            x.visible = vis;
-                        }
-                        changed = true;
-                    }
-                    let mut lock = l.locked;
-                    if { let lbl = if lock { "🔒" } else { "🔓" }; ui.toggle_value(&mut lock, lbl) }.on_hover_text("Lock position").changed() {
-                        if let Some(x) = self.scene_mut().and_then(|s| s.layer_mut(&l.id)) {
-                            x.locked = lock;
-                        }
-                        changed = true;
-                    }
-                    let warn = matches!(l.source, SourceKind::Unsupported { .. } | SourceKind::Browser { .. } | SourceKind::Ndi { .. });
-                    let mut t = RichText::new(format!("{}  ", l.name));
-                    if !l.visible {
-                        t = t.weak();
-                    }
-                    let r = ui.selectable_label(self.selected_layer.as_deref() == Some(&l.id), t);
-                    ui.label(RichText::new(l.source.type_label()).small().weak());
-                    if warn {
-                        ui.label(RichText::new("⚠").color(Color32::YELLOW)).on_hover_text("Not shown by Belfry yet; see its properties");
-                    }
-                    if r.clicked() {
-                        select = Some(l.id.clone());
-                    }
-                });
-            }
-        });
-        if let Some(s) = select {
-            self.selected_layer = Some(s);
-        }
-        if changed {
-            self.mark_changed();
-        }
-        ui.horizontal(|ui| {
-            ui.menu_button("➕ Add", |ui| self.add_source_menu(ui));
-            let sel = self.selected_layer.clone().filter(|id| scene.layer(id).is_some());
-            let has = sel.is_some();
-            let act = |ui: &mut Ui, label: &str, tip: &str| ui.add_enabled(has, egui::Button::new(label)).on_hover_text(tip).clicked();
-            let up = act(ui, "⏶", "Move up");
-            let down = act(ui, "⏷", "Move down");
-            let front = act(ui, "⏫", "Bring to front");
-            let back = act(ui, "⏬", "Send to back");
-            let dup = act(ui, "⧉", "Duplicate");
-            let del = act(ui, "🗑", "Remove");
-            if let Some(id) = sel {
-                if dup {
-                    let new_id = self.project.new_id("layer");
-                    if let Some(s) = self.scene_mut() {
-                        if let Some(i) = s.layers.iter().position(|l| l.id == id) {
-                            let mut c = s.layers[i].clone();
-                            c.id = new_id.clone();
-                            c.name = format!("{} copy", c.name);
-                            c.rect.x += 0.02;
-                            c.rect.y += 0.02;
-                            s.layers.insert(i + 1, c);
-                        }
-                    }
-                    self.selected_layer = Some(new_id);
-                    self.mark_changed();
-                }
-                if let Some(s) = self.scene_mut() {
-                    if up {
-                        s.raise(&id);
-                    }
-                    if down {
-                        s.lower(&id);
-                    }
-                    if front {
-                        s.bring_to_front(&id);
-                    }
-                    if back {
-                        s.send_to_back(&id);
-                    }
-                }
-                if up || down || front || back {
-                    self.mark_changed();
-                }
-                if del {
-                    self.remove_selected_layer();
-                }
-            }
-        });
-    }
-
     // ---------------------------------------------------------------- properties
 
     fn properties_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Properties");
         let Some(id) = self.selected_layer.clone() else {
-            ui.label(RichText::new("Pick a layer to change it. Drag it in the preview to move it; drag the corners to resize. Hold Shift to turn off snapping.").weak());
+            ui.label(RichText::new("Pick a source to change it. Drag it on the stage to move it; drag the corners to resize. Hold Shift to turn off snapping.").weak());
             return;
         };
         let devices = self.devices.lock().clone().unwrap_or_default();
@@ -1037,6 +1566,8 @@ impl BelfryApp {
             return;
         };
         let before = layer.clone();
+        let is_media = matches!(layer.source, SourceKind::MediaFile { .. } | SourceKind::Playlist { .. });
+        let mut restart = false;
         egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| {
             egui::Grid::new("props_common").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 ui.label("Name");
@@ -1095,9 +1626,16 @@ impl BelfryApp {
                     ui.end_row();
                 }
             });
+            if is_media {
+                ui.add_space(6.0);
+                restart = ui.button("⟲ Restart video").on_hover_text("Play it again from the start").clicked();
+            }
         });
         if *layer != before {
             self.mark_changed();
+        }
+        if restart {
+            self.restart_layer_media(&id);
         }
     }
 
@@ -1190,12 +1728,36 @@ impl BelfryApp {
         });
     }
 
+    fn properties_window(&mut self, ctx: &egui::Context) {
+        if !self.show_props {
+            return;
+        }
+        let mut open = true;
+        let name = self.selected_layer.as_ref().and_then(|id| self.scene().and_then(|s| s.layer(id))).map(|l| l.name.clone());
+        let title = match name {
+            Some(n) => format!("Source properties: {n}"),
+            None => "Source properties".to_string(),
+        };
+        egui::Window::new(title).id(egui::Id::unique("props_window")).open(&mut open).default_width(440.0).default_pos([420.0, 140.0]).show(ctx, |ui| self.properties_panel(ui));
+        self.show_props = open;
+    }
+
+    fn mixer_window(&mut self, ctx: &egui::Context) {
+        if !self.show_mixer {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Audio mixer").open(&mut open).default_width(520.0).default_height(320.0).show(ctx, |ui| self.mixer_panel(ui));
+        self.show_mixer = open;
+    }
+
     // ---------------------------------------------------------------- windows
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut restart = false;
         let mut changed = false;
+        let mut workspace_changed = false;
         egui::Window::new("Settings").open(&mut open).default_width(560.0).vscroll(true).show(ctx, |ui| {
             ui.heading("Where to stream");
             ui.label(RichText::new("Stream keys are saved only in Belfry's settings file on this computer.").weak());
@@ -1335,6 +1897,19 @@ impl BelfryApp {
             });
 
             ui.separator();
+            ui.heading("Scenes");
+            let before = self.settings.workspace;
+            ui.horizontal(|ui| {
+                ui.label("Workspace");
+                ui.radio_value(&mut self.settings.workspace, Workspace::Split, "Split mode");
+                ui.radio_value(&mut self.settings.workspace, Workspace::Classic, "Classic mode");
+            });
+            if self.settings.workspace != before {
+                workspace_changed = true;
+            }
+            changed |= ui.checkbox(&mut self.settings.restart_media_on_live, "Restart videos when their scene goes live").on_hover_text("Countdowns and bumpers start from the beginning each time").changed();
+
+            ui.separator();
             ui.heading("ffmpeg");
             ui.label(format!("In use: {}", self.engine.ffmpeg_path().display()));
             ui.horizontal(|ui| {
@@ -1346,7 +1921,11 @@ impl BelfryApp {
             });
         });
         self.show_settings = open;
+        if workspace_changed {
+            self.workspace_changed();
+        }
         if changed {
+            self.apply_engine_settings();
             self.settings_changed = true;
             if self.monitoring {
                 self.engine.set_monitor(true, (!self.settings.monitor_device.is_empty()).then(|| self.settings.monitor_device.clone()));
@@ -1533,23 +2112,43 @@ impl eframe::App for BelfryApp {
                 self.pending = Pending::Discard(AfterDiscard::Quit);
             }
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
+        let no_focus = ctx.memory(|m| m.focused().is_none());
+        let (save, copy, paste) = ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::S), i.modifiers.command && i.key_pressed(Key::C), i.modifiers.command && i.key_pressed(Key::V)));
+        if save {
             self.save(false);
         }
+        if no_focus && copy {
+            self.copy_selected_layer();
+        }
+        if no_focus && paste {
+            self.paste_layer();
+        }
         self.update_textures(&ctx);
+        self.update_thumbs(&ctx);
+        if self.display_since.elapsed() >= Duration::from_secs(1) {
+            self.display_fps = self.display_frames as f32 / self.display_since.elapsed().as_secs_f32();
+            self.display_frames = 0;
+            self.display_since = Instant::now();
+        }
+        // Follow the engine's preview after a Push Live with Swap on.
+        if !self.changed && self.renaming.is_none() {
+            let engine_preview = self.engine.shared.preview_scene.lock().clone();
+            if engine_preview != self.preview_scene && self.project.scene(&engine_preview).is_some() {
+                self.preview_scene = engine_preview;
+                self.selected_layer = None;
+            }
+        }
 
-        egui::Panel::top("menu").show(ui, |ui| {
-            self.menu_bar(ui);
-            self.toolbar(ui);
+        egui::Panel::top("menu").frame(egui::Frame::new().fill(HEADER_BG).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(HEADER_BG).inner_margin(egui::Margin::symmetric(8, 2))).show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("lower").resizable(true).default_size(300.0).min_size(200.0).frame(egui::Frame::new().fill(PANEL_BG)).show(ui, |ui| {
+            egui::Panel::left("sources_panel").resizable(true).default_size(560.0).min_size(380.0).frame(egui::Frame::new().fill(PANEL_BG).inner_margin(egui::Margin::same(6))).show(ui, |ui| self.sources_panel(ui));
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(PANEL_BG).inner_margin(egui::Margin::same(6))).show(ui, |ui| self.scenes_panel(ui));
         });
-        egui::Panel::bottom("lower").resizable(true).default_size(300.0).min_size(180.0).show(ui, |ui| {
-            egui::Panel::left("scenes_panel").resizable(true).default_size(210.0).show(ui, |ui| self.scenes_panel(ui));
-            egui::Panel::left("layers_panel").resizable(true).default_size(300.0).show(ui, |ui| self.layers_panel(ui));
-            egui::Panel::right("mixer_panel").resizable(true).default_size(420.0).show(ui, |ui| self.mixer_panel(ui));
-            egui::CentralPanel::default().show(ui, |ui| self.properties_panel(ui));
-        });
-        egui::CentralPanel::default().show(ui, |ui| self.video_area(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(STAGE_BG)).show(ui, |ui| self.stage_area(ui));
 
+        self.properties_window(&ctx);
+        self.mixer_window(&ctx);
         self.settings_window(&ctx);
         self.log_window(&ctx);
         self.dialogs(&ctx);
@@ -1571,6 +2170,104 @@ impl eframe::App for BelfryApp {
 }
 
 // -------------------------------------------------------------------- helpers
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL_BG;
+    v.window_fill = Color32::from_rgb(36, 37, 41);
+    v.extreme_bg_color = Color32::from_rgb(18, 18, 20);
+    v.faint_bg_color = Color32::from_rgb(38, 39, 43);
+    v.selection.bg_fill = Color32::from_rgb(0, 110, 170);
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = ACCENT;
+    v.window_corner_radius = egui::CornerRadius::same(4);
+    v.menu_corner_radius = egui::CornerRadius::same(3);
+    let w = &mut v.widgets;
+    for s in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        s.corner_radius = egui::CornerRadius::same(2);
+    }
+    w.noninteractive.bg_fill = PANEL_BG;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 53, 58));
+    w.inactive.bg_fill = Color32::from_rgb(58, 58, 62);
+    w.inactive.weak_bg_fill = Color32::from_rgb(52, 52, 56);
+    w.hovered.bg_fill = Color32::from_rgb(72, 72, 78);
+    w.hovered.weak_bg_fill = Color32::from_rgb(68, 68, 74);
+    w.active.bg_fill = ACCENT;
+    w.active.weak_bg_fill = Color32::from_rgb(0, 120, 190);
+    w.open.weak_bg_fill = Color32::from_rgb(62, 62, 68);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        s.spacing.button_padding = Vec2::new(8.0, 3.0);
+    });
+}
+
+/// A panel title in XSplit's style: bold name, a hint on the right.
+fn section_header(ui: &mut Ui, title: &str, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(13.5));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(hint).small().weak()).truncate());
+        });
+    });
+}
+
+fn top_align(r: Rect, area: Rect) -> Rect {
+    r.translate(Vec2::new(0.0, area.min.y - r.min.y))
+}
+
+fn source_icon(s: &SourceKind) -> &'static str {
+    match s {
+        SourceKind::Camera { .. } => "📷",
+        SourceKind::AudioInput { .. } => "🎤",
+        SourceKind::Screen { .. } => "🖵",
+        SourceKind::Window { .. } => "🗔",
+        SourceKind::MediaFile { .. } | SourceKind::Playlist { .. } => "🎞",
+        SourceKind::NetworkStream { .. } => "📡",
+        SourceKind::Image { .. } | SourceKind::Slideshow { .. } => "🖼",
+        SourceKind::Text(_) => "T",
+        SourceKind::Color { .. } => "■",
+        SourceKind::Scene { .. } => "🎬",
+        SourceKind::Browser { .. } => "🌐",
+        SourceKind::Ndi { .. } => "📶",
+        SourceKind::Unsupported { .. } => "?",
+    }
+}
+
+/// CPU and memory used by Belfry and the ffmpeg processes it started.
+#[derive(Clone, Copy, Default)]
+struct SysStats {
+    cpu: f32,
+    mem_mb: u64,
+}
+
+fn spawn_sys_monitor(slot: Arc<Mutex<SysStats>>) {
+    let _ = std::thread::Builder::new().name("belfry-sysinfo".into()).spawn(move || {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+        let Ok(me) = sysinfo::get_current_pid() else { return };
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
+        let mut sys = System::new();
+        loop {
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cpu().with_memory());
+            let mut cpu = 0.0;
+            let mut mem = 0;
+            for (pid, p) in sys.processes() {
+                // Linux lists threads as processes too; count each process once.
+                if p.thread_kind().is_some() {
+                    continue;
+                }
+                if *pid == me || p.parent() == Some(me) {
+                    cpu += p.cpu_usage();
+                    mem += p.memory();
+                }
+            }
+            *slot.lock() = SysStats { cpu: cpu / cores, mem_mb: mem / 1_048_576 };
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 
 fn file_label(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "File".into())
@@ -1627,10 +2324,20 @@ const MEDIA_EXT: &[&str] = &["mp4", "mov", "mkv", "avi", "wmv", "webm", "flv", "
 /// Grid rows for the fields of one source kind.
 fn source_editor(ui: &mut Ui, src: &mut SourceKind, devices: &DeviceList, scenes: &[(String, String)]) {
     match src {
-        SourceKind::Camera { device } => {
+        SourceKind::Camera { device, moniker } => {
             ui.label("Camera");
+            let before = device.clone();
             device_combo(ui, "cam", device, &devices.video);
+            if *device != before {
+                moniker.clear();
+            }
             ui.end_row();
+            if !moniker.is_empty() {
+                ui.label("");
+                ui.label(RichText::new("Uses the exact input saved by XSplit. Pick a camera above to change it.").weak())
+                    .on_hover_text(moniker.as_str());
+                ui.end_row();
+            }
         }
         SourceKind::AudioInput { device } => {
             ui.label("Input");

@@ -90,6 +90,21 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+/// XSplit saves a DirectShow device as its moniker, "@device:pnp:\\?\..." or
+/// "@device:sw:{..}\{..}". ffmpeg lists the same device under the
+/// "alternative name" "@device_pnp_\\?\..." / "@device_sw_{..}\{..}" and
+/// accepts that in place of the friendly name. This is the only way to pick
+/// one input of a card like the DeckLink Quad, whose inputs share a name.
+pub fn dshow_alternative_name(moniker: &str) -> Option<String> {
+    let m = moniker.trim();
+    for (from, to) in [("@device:pnp:", "@device_pnp_"), ("@device:sw:", "@device_sw_"), ("@device:cm:", "@device_cm_")] {
+        if let Some(rest) = m.strip_prefix(from) {
+            return Some(format!("{to}{rest}"));
+        }
+    }
+    m.starts_with("@device_").then(|| m.to_string())
+}
+
 /// Parse "\\.\DISPLAY2" or "2" into a zero-based monitor index.
 pub fn display_index(display: &str) -> Option<u32> {
     let digits: String = display.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
@@ -104,13 +119,14 @@ pub fn input_spec(source: &SourceKind, canvas: &Canvas, os: Os, use_ddagrab: boo
     let fps = canvas.fps.to_string();
     let mut spec = InputSpec { args: Vec::new(), video: true, audio: false, live: true, temp_file: None };
     match (source, os) {
-        (SourceKind::Camera { device }, Os::Windows) => {
-            spec.args = vec![s("-f"), s("dshow"), s("-rtbufsize"), s("256M"), s("-i"), format!("video={device}")];
+        (SourceKind::Camera { device, moniker }, Os::Windows) => {
+            let name = dshow_alternative_name(moniker).unwrap_or_else(|| device.clone());
+            spec.args = vec![s("-f"), s("dshow"), s("-rtbufsize"), s("256M"), s("-i"), format!("video={name}")];
         }
-        (SourceKind::Camera { device }, Os::Linux) => {
+        (SourceKind::Camera { device, .. }, Os::Linux) => {
             spec.args = vec![s("-f"), s("v4l2"), s("-i"), if device.is_empty() { s("/dev/video0") } else { device.clone() }];
         }
-        (SourceKind::Camera { device }, Os::MacOs) => {
+        (SourceKind::Camera { device, .. }, Os::MacOs) => {
             spec.args = vec![s("-f"), s("avfoundation"), s("-framerate"), fps.clone(), s("-i"), format!("{device}:none")];
         }
         (SourceKind::AudioInput { device }, Os::Windows) => {
@@ -732,7 +748,15 @@ mod tests {
     #[test]
     fn windows_inputs() {
         let c = Canvas::default();
-        let cam = input_spec(&SourceKind::Camera { device: "Cam".into() }, &c, Os::Windows, true).unwrap();
+        let deck = input_spec(
+            &SourceKind::Camera { device: "Blackmagic DeckLink Quad HDMI Recorder".into(), moniker: r"@device:pnp:\\?\decklink#avstream#6&211cb08&0&0#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\decklinkcapture3".into() },
+            &c,
+            Os::Windows,
+            true,
+        )
+        .unwrap();
+        assert!(deck.args.contains(&r"video=@device_pnp_\\?\decklink#avstream#6&211cb08&0&0#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\decklinkcapture3".to_string()));
+        let cam = input_spec(&SourceKind::Camera { device: "Cam".into(), moniker: String::new() }, &c, Os::Windows, true).unwrap();
         assert_eq!(cam.args.last().unwrap(), "video=Cam");
         let scr = input_spec(&SourceKind::Screen { display: r"\\.\DISPLAY2".into(), show_cursor: true }, &c, Os::Windows, true).unwrap();
         assert!(scr.args.iter().any(|a| a.starts_with("ddagrab=output_idx=1")));
@@ -747,7 +771,7 @@ mod tests {
     #[test]
     fn linux_inputs_and_files() {
         let c = Canvas::default();
-        let cam = input_spec(&SourceKind::Camera { device: String::new() }, &c, Os::Linux, true).unwrap();
+        let cam = input_spec(&SourceKind::Camera { device: String::new(), moniker: String::new() }, &c, Os::Linux, true).unwrap();
         assert_eq!(cam.args, ["-f", "v4l2", "-i", "/dev/video0"]);
         assert!(input_spec(&SourceKind::Window { title: "x".into(), executable: String::new() }, &c, Os::Linux, true).is_err());
         let f = input_spec(&SourceKind::MediaFile { path: "a.mp4".into(), looping: true }, &c, Os::Linux, true).unwrap();

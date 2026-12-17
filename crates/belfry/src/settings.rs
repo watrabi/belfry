@@ -12,6 +12,15 @@ pub enum TransitionKind {
     Fade,
 }
 
+/// XSplit's two workspace modes: a preview stage beside the live stage, or
+/// one stage where every change is live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Workspace {
+    #[default]
+    Split,
+    Classic,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -26,6 +35,9 @@ pub struct AppSettings {
     pub swap_on_take: bool,
     pub monitor_device: String,
     pub last_project: Option<PathBuf>,
+    pub workspace: Workspace,
+    /// Start videos from the beginning when their scene goes live.
+    pub restart_media_on_live: bool,
 }
 
 fn user_dir(kind: fn(&directories::UserDirs) -> Option<&std::path::Path>, fallback: &str) -> PathBuf {
@@ -49,6 +61,8 @@ impl Default for AppSettings {
             swap_on_take: false,
             monitor_device: String::new(),
             last_project: None,
+            workspace: Workspace::Split,
+            restart_media_on_live: true,
         }
     }
 }

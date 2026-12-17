@@ -190,7 +190,7 @@ pub fn import_xsplit(xml: &str) -> Result<ImportReport, ImportError> {
     }
 
     for (si, s) in raw.iter().enumerate() {
-        let scene_name = if s.name.trim().is_empty() { format!("Scene {}", si + 1) } else { s.name.clone() };
+        let scene_name = if s.name.trim().is_empty() { format!("Scene {}", si + 1) } else { s.name.split_whitespace().collect::<Vec<_>>().join(" ") };
         let mut scene = Scene::new(scene_ids[si].clone(), scene_name.clone());
         for (ii, a) in s.items.iter().enumerate() {
             let get = |k: &str| a.get(k).map(String::as_str).unwrap_or("");
@@ -201,6 +201,7 @@ pub fn import_xsplit(xml: &str) -> Result<ImportReport, ImportError> {
             if name.is_empty() {
                 name = get("name").trim().to_string();
             }
+            name = clean_layer_name(&name);
             if name.is_empty() {
                 name = source.type_label().to_string();
             }
@@ -338,7 +339,12 @@ fn map_source(xs_type: i64, a: &HashMap<String, String>, notes: &mut Vec<String>
                 let url = item.split('\\').next().unwrap_or(item).to_string();
                 return SourceKind::NetworkStream { url };
             }
-            SourceKind::MediaFile { path: item.to_string(), looping }
+            // XSplit may append "*in*out" trim points to the path.
+            let path = strip_trim_suffix(item);
+            if is_image_path(&path) {
+                return SourceKind::Image { path };
+            }
+            SourceKind::MediaFile { path, looping }
         }
         // DirectShow video device, or an audio device.
         2 => {
@@ -354,10 +360,11 @@ fn map_source(xs_type: i64, a: &HashMap<String, String>, notes: &mut Vec<String>
                 if !audio.trim().is_empty() {
                     notes.push("also captured sound from an audio device; add it as an audio input if you need it".into());
                 }
-                SourceKind::Camera { device }
+                let moniker = if item.starts_with("@device") { item.to_string() } else { String::new() };
+                SourceKind::Camera { device, moniker }
             }
         }
-        4 => SourceKind::Image { path: item.to_string() },
+        4 => SourceKind::Image { path: strip_trim_suffix(item) },
         5 => map_capture(item, get("ScrCapShowMouse").trim() == "1", notes),
         7 => {
             let inner = unescape_twice(item);
@@ -376,6 +383,47 @@ fn map_source(xs_type: i64, a: &HashMap<String, String>, notes: &mut Vec<String>
         11 => SourceKind::Scene { scene_id: item.trim().to_string() },
         t => unsupported(&format!("XSplit item type {t}"), item, notes),
     }
+}
+
+const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tga", "tif"];
+
+fn is_image_path(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    path.contains('.') && IMAGE_EXTS.contains(&ext.as_str())
+}
+
+/// "C:\clip.mp4*0*0" -> "C:\clip.mp4". Only strips a tail of `*` and digits.
+fn strip_trim_suffix(item: &str) -> String {
+    let t = item.trim();
+    if let Some(i) = t.find('*') {
+        let tail = &t[i..];
+        if tail.chars().all(|c| c == '*' || c.is_ascii_digit() || c == '.' || c == '-') {
+            return t[..i].to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// XSplit stores the full source string, with its settings, as the name of
+/// network streams: `rtmp://host/app\\demux:...\filter:delay_ms:0 CAM 4`.
+/// Keep the URL and anything typed after the settings.
+fn clean_layer_name(name: &str) -> String {
+    let n = name.trim();
+    let mut out = n.to_string();
+    if n.contains("://") {
+        if let Some(i) = n.find('\\') {
+            let url = &n[..i];
+            let rest = &n[i..];
+            let tail = match rest.rfind("delay_ms:") {
+                Some(j) => rest[j + "delay_ms:".len()..].trim_start_matches(|c: char| c.is_ascii_digit()),
+                None => "",
+            };
+            out = format!("{url} {tail}");
+        }
+    } else if (n.contains(":\\") || n.starts_with("\\\\") || n.starts_with('/')) && !n.contains('\n') {
+        out = basename(n);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn unsupported(origin: &str, raw: &str, notes: &mut Vec<String>) -> SourceKind {
@@ -430,6 +478,10 @@ fn hex_color(s: &str, alpha: u8) -> Option<u32> {
     }
 }
 
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
 fn parse_plugin_json(s: &str) -> Option<Value> {
     serde_json::from_str(s).ok().or_else(|| serde_json::from_str(&s.replace('\\', "/")).ok())
 }
@@ -460,24 +512,36 @@ fn map_html(item: &str, notes: &mut Vec<String>) -> SourceKind {
             "thin" => 2.0,
             "thick" => 4.0,
             "thicker" => 8.0,
-            _ => 0.0,
+            // Newer XSplit text sources store a width in pixels instead.
+            _ => num(&v["outlineWidth"]).unwrap_or(0.0) as f32,
         };
-        let align = match v["textAlign"].as_str().unwrap_or("") {
+        let align_key = v["hAlign"].as_str().or(v["textAlign"].as_str()).unwrap_or("");
+        let align = match align_key {
             "center" => TextAlign::Center,
             "right" => TextAlign::Right,
             _ => TextAlign::Left,
         };
+        let color_key = v["fontColor"].as_str().or(v["color"].as_str()).unwrap_or("");
+        let background = match v["backgroundColor"].as_str() {
+            Some(c) if c != "transparent" => hex_color(c, 255).unwrap_or(0),
+            _ => 0,
+        };
         let style = TextStyle {
-            text: v["text"].as_str().unwrap_or("").to_string(),
+            text: v["text"].as_str().unwrap_or("").trim_end_matches('\n').to_string(),
             font: v["fontStyle"].as_str().or(v["fontFamily"].as_str()).unwrap_or("").to_string(),
-            size: v["fontSize"].as_f64().or_else(|| v["fontSize"].as_str().and_then(|s| s.parse().ok())).unwrap_or(64.0) as f32,
-            color: hex_color(v["color"].as_str().unwrap_or(""), alpha).unwrap_or(0xFFFF_FF00 | alpha as u32),
+            size: num(&v["fontSize"]).unwrap_or(64.0) as f32,
+            color: hex_color(color_key, alpha).unwrap_or(0xFFFF_FF00 | alpha as u32),
             outline_color: hex_color(v["outlineColor"].as_str().unwrap_or(""), 255).unwrap_or(0x0000_00FF),
             outline,
-            background: 0,
+            background,
             align,
+            bold: v["bold"].as_bool().unwrap_or(false),
         };
         return SourceKind::Text(style);
+    }
+    if item.starts_with("html:plugin:backgroundSourceplg") {
+        notes.push("is an XSplit background; it is imported as a black fill".into());
+        return SourceKind::Color { rgba: 0x0000_00FF };
     }
     if item.starts_with("http://") || item.starts_with("https://") {
         let url = item.split('*').next().unwrap_or(item).to_string();
@@ -490,6 +554,19 @@ fn map_html(item: &str, notes: &mut Vec<String>) -> SourceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleans_xsplit_layer_names() {
+        assert_eq!(clean_layer_name(r"rtmp://192.168.0.50/live/cam\\demux:rtmp_live:live\filter:delay_ms:0  CAM 4"), "rtmp://192.168.0.50/live/cam CAM 4");
+        assert_eq!(clean_layer_name(r"rtmp://h/live/av0\\demux:rtmp_live:live\filter:delay_ms:1000"), "rtmp://h/live/av0");
+        assert_eq!(clean_layer_name(r"D:\B  P VEDIOS\EXIT USE THIS.mp4"), "EXIT USE THIS.mp4");
+        assert_eq!(clean_layer_name("     CLOSE UP CAM        Cam 3"), "CLOSE UP CAM Cam 3");
+        assert_eq!(clean_layer_name("Overhead"), "Overhead");
+        assert_eq!(strip_trim_suffix(r"D:\a\clip (1080p).mp4*0*0"), r"D:\a\clip (1080p).mp4");
+        assert_eq!(strip_trim_suffix(r"D:\a\b*c.mp4"), r"D:\a\b*c.mp4");
+        assert!(is_image_path(r"C:\x\5478.png"));
+        assert!(!is_image_path(r"C:\x\clip.mp4"));
+    }
 
     #[test]
     fn rejects_other_xml() {
